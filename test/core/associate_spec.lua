@@ -235,4 +235,38 @@ describe("Association", function()
     local X = cordis.class("X")
     root.foo:bar(X)
   end)
+
+  it("re-resolves service associations when tracker metadata changes on a cached proxy", function()
+    local root = U.root()
+    local tracker = { property = "ctx" }
+    local target = { [Service.tracker] = tracker, ctx = root, raw = "own" }
+
+    root:provide("svcA.alpha", "from-a")
+    root:provide("svcB.beta", "from-b")
+    root:provide("svcB.prop", "initial-b")
+
+    local proxy
+    local rootProxy = root.reflect:trace(target)
+    cordis.await(root:inject({ "svcA.alpha", "svcB.beta", "svcB.prop" }, function(ctx)
+      proxy = ctx.reflect:trace(target)
+      -- Initially no `associate`: reads plain property or nil
+      expect(proxy.raw).to.equal("own")
+      expect(proxy.alpha).to.equal(nil)
+
+      -- Enable `associate = "svcA"` on the same tracker table
+      tracker.associate = "svcA"
+      expect(proxy.alpha).to.equal("from-a")
+
+      -- Switch `associate` to `"svcB"`: old `"svcA.alpha"` must not resolve, new `"svcB.*"` must
+      tracker.associate = "svcB"
+      expect(proxy.alpha).to.equal(nil)
+      expect(proxy.beta).to.equal("from-b")
+      rootProxy.prop = "updated-b"
+      expect(ctx["svcB.prop"]).to.equal("updated-b")
+
+      -- Clear `associate`: associated lookups stop resolving
+      tracker.associate = nil
+      expect(proxy.beta).to.equal(nil)
+    end))
+  end)
 end)

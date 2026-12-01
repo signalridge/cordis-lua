@@ -941,4 +941,78 @@ describe("loader P1 lifecycle fixes: #8, #12", function()
     expect(cleaned).to.equal(true)
     expect(settled).to.equal(true)
   end)
+
+  it("normalizes cordis.null optional entry IDs to generated string IDs", function()
+    local _, loader = T.setup()
+    local plug = loader:mock("plug", function() end)
+
+    local id1 = loader:create({ id = cordis.null, name = "plug" }):await()
+    local id2 = loader:create({ id = cordis.null, name = "plug" }):await()
+    loader:await():await()
+
+    expect(type(id1)).to.equal("string")
+    expect(type(id2)).to.equal("string")
+    expect(id1 ~= id2).to.equal(true)
+    expect(loader.store[cordis.null]).to.equal(nil)
+    expect(loader.store[id1].options.id).to.equal(id1)
+    expect(loader.store[id2].options.id).to.equal(id2)
+    expect(plug).to.have.length(2)
+
+    -- EntryGroup:update also treats cordis.null IDs as anonymous rather than colliding
+    loader:read({ { id = cordis.null, name = "plug" }, { id = cordis.null, name = "plug" } }):await()
+    loader:await():await()
+    expect(loader.store[cordis.null]).to.equal(nil)
+    expect(type(loader.data[1].id)).to.equal("string")
+    expect(type(loader.data[2].id)).to.equal("string")
+    expect(loader.data[1].id ~= loader.data[2].id).to.equal(true)
+  end)
+
+  it(
+    "skips redundant proto.setPrototypeOf calls in Entry:_patchContext when parent prototypes are unchanged",
+    function()
+      local root, loader = T.setup()
+      loader:mock("plug", function() end)
+      local resolveEpoch = require("cordis.resolve_epoch")
+
+      local id = loader:create({ id = "same-parent", name = "plug", config = { n = 1 } }):await()
+      loader:await():await()
+      local entry = loader.store[id]
+
+      local calls = 0
+      local origSetProto = proto.setPrototypeOf
+      proto.setPrototypeOf = function(o, p)
+        if rawequal(o, entry.ctx) or rawequal(o, entry._intercept) then
+          calls = calls + 1
+        end
+        return origSetProto(o, p)
+      end
+      local ok, err = pcall(function()
+        local peBefore = proto._protoEpoch.n
+        local cvBefore = proto._ctxVersion.n
+        local reBefore = resolveEpoch.n
+        -- Calling setPrototypeOf with the same prototype is also a no-op
+        proto.setPrototypeOf(entry.ctx, proto.getPrototypeOf(entry.ctx))
+        expect(proto._protoEpoch.n).to.equal(peBefore)
+        expect(proto._ctxVersion.n).to.equal(cvBefore)
+        expect(resolveEpoch.n).to.equal(reBefore)
+
+        calls = 0
+        loader:update(id, { config = { n = 2 } }):await()
+        loader:await():await()
+        expect(calls).to.equal(0)
+
+        -- Moving into a group does re-parent self.ctx and self._intercept
+        local gid = loader:create({ id = "grp", name = "@cordisjs/group", group = true, config = {} }):await()
+        loader:update(id, {}, gid):await()
+        loader:await():await()
+        expect(calls).to.equal(2)
+        expect(rawequal(proto.getPrototypeOf(entry.ctx), loader.store[gid].subgroup.ctx)).to.equal(true)
+      end)
+      proto.setPrototypeOf = origSetProto
+      if not ok then
+        error(err, 0)
+      end
+      expect(root.registry.size >= 0).to.equal(true)
+    end
+  )
 end)

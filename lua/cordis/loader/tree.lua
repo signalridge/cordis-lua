@@ -253,7 +253,7 @@ function EntryTree:await()
 end
 
 function EntryTree:ensureId(options)
-  if options.id == nil or options.id == "" then
+  if cordis.isNullable(options.id) or options.id == "" then
     repeat
       options.id = string.format("%08x", math.random(0, 0xffffffff))
     until not self.store[options.id]
@@ -337,7 +337,7 @@ function EntryTree:create(options, parent, position)
       error(utils.EntryValidationError.new(issues), 0)
     end
     validatePosition(position)
-    if options.id ~= nil and options.id ~= "" and group.tree.store[options.id] then
+    if not cordis.isNullable(options.id) and options.id ~= "" and group.tree.store[options.id] then
       error(cordis.Error.new("entry " .. options.id .. " already exists"), 0)
     end
     local id = group.tree:ensureId(options)

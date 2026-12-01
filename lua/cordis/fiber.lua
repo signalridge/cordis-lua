@@ -1228,12 +1228,19 @@ end
 
 local function runUpdate(fiber, host, config, noSave, queuedGate)
   fiber:assertActive()
+  if not fiber.runtime then
+    error(errors.Error.new("cannot update config on root fiber"), 2)
+  end
   local myGen = (fiber._updateGen or 0) + 1
   fiber._updateGen = myGen
   local loaded = fiber._runner.epoch ~= INACTIVE
   local resolved
-  if loaded then
+  if loaded or not fiber._options.config or fiber.committed ~= nil then
     resolved = fiber:_resolve(config)
+  else
+    resolved = fiber.context:waterfall("internal/config", fiber, function()
+      return config
+    end)
   end
   if fiber._updateGen ~= myGen then
     if queuedGate then

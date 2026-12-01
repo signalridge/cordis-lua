@@ -660,4 +660,42 @@ describe("Events", function()
       expect(localCalls).to.deep.equal({ 1, 2 })
     end)
   end)
+
+  it("isolates dispatch arguments from mutations inside internal/dispatch observers", function()
+    local root = setup()
+    local seen = {}
+    root:on("internal/dispatch", function(_, _, args)
+      args[1] = "tampered"
+      args[2] = "tampered2"
+      args.n = 99
+    end)
+    root:on("custom/obs", function(a, b)
+      seen[#seen + 1] = { a, b }
+      return a .. ":" .. b
+    end)
+    root:on("custom/wf", function(a, nextFn)
+      seen[#seen + 1] = { "wf", a }
+      return a .. "+" .. nextFn()
+    end)
+
+    root:emit("custom/obs", "x", "y")
+    expect(root:bail("custom/obs", "b1", "b2")).to.equal("b1:b2")
+    expect(cordis.await(root:serial("custom/obs", "s1", "s2"))).to.equal("s1:s2")
+    cordis.await(root:parallel("custom/obs", "p1", "p2"))
+    expect(root:waterfall("custom/wf", "w1", function()
+      return "end"
+    end)).to.equal("w1+end")
+    local _, _, _, resolvedArgs = root.events:resolve("emit", "custom/obs", "r1", "r2")
+    expect(resolvedArgs[1]).to.equal("r1")
+    expect(resolvedArgs[2]).to.equal("r2")
+    expect(resolvedArgs.n).to.equal(2)
+
+    expect(seen).to.deep.equal({
+      { "x", "y" },
+      { "b1", "b2" },
+      { "s1", "s2" },
+      { "p1", "p2" },
+      { "wf", "w1" },
+    })
+  end)
 end)

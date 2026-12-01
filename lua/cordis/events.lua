@@ -142,7 +142,7 @@ end
 -- returns thisArg, hooks, name, args (packed, without thisArg and name).
 -- Unfiltered hooks may return a shared cached array (read-only within Cordis);
 -- the public `resolve` copies it before returning.
-local function resolveInternal(self, mode, ...)
+local function resolveInternal(self, raw, mode, ...)
   local args = table.pack(...)
   local first = 1
   local thisArg
@@ -152,22 +152,26 @@ local function resolveInternal(self, mode, ...)
   end
   local name = args[first]
   local rest = table.pack(table.unpack(args, first + 1, args.n))
-  if self._hooks["internal/dispatch"] and (type(name) ~= "string" or name:sub(1, 9) ~= "internal/") then
+  if raw._hooks["internal/dispatch"] and (type(name) ~= "string" or name:sub(1, 9) ~= "internal/") then
     local list = {}
     for i = 1, rest.n do
       list[i] = rest[i]
     end
     list.n = rest.n
-    self:emit("internal/dispatch", mode, name, list, thisArg)
+    if getmetatable(raw) == EventsService and rawget(raw, "emit") == nil then
+      EventsService.emit(self, "internal/dispatch", mode, name, list, thisArg)
+    else
+      self:emit("internal/dispatch", mode, name, list, thisArg)
+    end
   end
   local filter = thisArg ~= nil and protoGetWatched(thisArg, FILTER) or nil
-  local bucket = self._hooks[name]
+  local bucket = raw._hooks[name]
   if not bucket then
     return thisArg, EMPTY, name, rest
   end
   local hooks
   if not filter then
-    hooks = getSnapshot(self, name, bucket)
+    hooks = getSnapshot(raw, name, bucket)
   else
     hooks = filterHooks(self, name, bucket, filter, thisArg)
   end
@@ -176,7 +180,8 @@ end
 
 -- adapter-facing resolution returns an independent hook array
 function EventsService:resolve(mode, ...)
-  local thisArg, hooks, name, rest = resolveInternal(self, mode, ...)
+  local raw = unwrapEvents(self)
+  local thisArg, hooks, name, rest = resolveInternal(self, raw, mode, ...)
   local copy = {}
   for i = 1, #hooks do
     local hook = hooks[i]
@@ -188,7 +193,8 @@ function EventsService:resolve(mode, ...)
 end
 
 function EventsService:listeners(name)
-  local bucket = self._hooks[name]
+  local raw = unwrapEvents(self)
+  local bucket = raw._hooks[name]
   if not bucket then
     return {}
   end
@@ -200,7 +206,8 @@ function EventsService:listeners(name)
 end
 
 function EventsService:listenerCount(name)
-  local bucket = self._hooks[name]
+  local raw = unwrapEvents(self)
+  local bucket = raw._hooks[name]
   return bucket and #bucket or 0
 end
 
@@ -227,8 +234,9 @@ end
 
 ---@deprecated
 function EventsService:dispatch(mode, args)
-  local thisArg, hooks = resolveInternal(self, mode, table.unpack(args, 1, args.n or #args))
-  local host = self.ctx.host
+  local raw, ctx = unwrapEvents(self)
+  local thisArg, hooks = resolveInternal(self, raw, mode, table.unpack(args, 1, args.n or #args))
+  local host = ctx.host
   local result = {}
   for i, hook in ipairs(hooks) do
     result[i] = function(...)
@@ -254,9 +262,9 @@ local function label(name)
   return string.format('"%s"', tostring(name))
 end
 
-local function parallel(self, ...)
-  local thisArg, hooks, name, args = resolveInternal(self, "parallel", ...)
-  local host = self.ctx.host
+local function parallel(self, raw, ctx, ...)
+  local thisArg, hooks, name, args = resolveInternal(self, raw, "parallel", ...)
+  local host = ctx.host
   local list = {}
   for i, hook in ipairs(hooks) do
     if hook.removed then
@@ -351,7 +359,7 @@ function EventsService:emit(...)
     end
     return emitNoThis(raw, ctx, ...)
   end
-  local thisArg, hooks, _, args = resolveInternal(self, "emit", ...)
+  local thisArg, hooks, _, args = resolveInternal(self, raw, "emit", ...)
   local host = ctx.host
   for _, hook in ipairs(hooks) do
     if not hook.removed then
@@ -363,8 +371,9 @@ end
 -- emit on a teardown path: every listener runs even if another one fails;
 -- errors are reported through `onError`
 function EventsService:_emitIsolated(onError, ...)
-  local thisArg, hooks, _, args = resolveInternal(self, "emit", ...)
-  local host = self.ctx.host
+  local raw, ctx = unwrapEvents(self)
+  local thisArg, hooks, _, args = resolveInternal(self, raw, "emit", ...)
+  local host = ctx.host
   for _, hook in ipairs(hooks) do
     if not hook.removed then
       local ok, err = pcall(invoke, host, hook, thisArg, args)
@@ -375,9 +384,9 @@ function EventsService:_emitIsolated(onError, ...)
   end
 end
 
-local function serial(self, ...)
-  local thisArg, hooks, _, args = resolveInternal(self, "serial", ...)
-  local host = self.ctx.host
+local function serial(self, raw, ctx, ...)
+  local thisArg, hooks, _, args = resolveInternal(self, raw, "serial", ...)
+  local host = ctx.host
   local f, resolve, reject = Future.withResolvers(host)
   local i = 0
   local function step()
@@ -408,13 +417,13 @@ local function serial(self, ...)
   return f
 end
 
-local function bailNoThis(self, name, ...)
-  local bucket = self._hooks[name]
+local function bailNoThis(raw, ctx, name, ...)
+  local bucket = raw._hooks[name]
   if not bucket then
     return
   end
-  local hooks = getSnapshot(self, name, bucket)
-  local host = self.ctx.host
+  local hooks = getSnapshot(raw, name, bucket)
+  local host = ctx.host
   for i = 1, #hooks do
     local hook = hooks[i]
     if not hook.removed then
@@ -426,19 +435,19 @@ local function bailNoThis(self, name, ...)
   end
 end
 
-local function bailWithThis(self, thisArg, name, ...)
-  local bucket = self._hooks[name]
+local function bailWithThis(raw, ctx, thisArg, name, ...)
+  local bucket = raw._hooks[name]
   if not bucket then
     return
   end
   local filter = protoGetWatched(thisArg, FILTER)
   local hooks
   if not filter then
-    hooks = getSnapshot(self, name, bucket)
+    hooks = getSnapshot(raw, name, bucket)
   else
     hooks = filterHooks(self, name, bucket, filter, thisArg)
   end
-  local host = self.ctx.host
+  local host = ctx.host
   for i = 1, #hooks do
     local hook = hooks[i]
     if not hook.removed then
@@ -451,15 +460,16 @@ local function bailWithThis(self, thisArg, name, ...)
 end
 
 function EventsService:bail(...)
-  if not self._hooks["internal/dispatch"] then
+  local raw, ctx = unwrapEvents(self)
+  if not raw._hooks["internal/dispatch"] then
     local first = ...
     if isThisArg(first) then
-      return bailWithThis(self, ...)
+      return bailWithThis(raw, ctx, ...)
     end
-    return bailNoThis(self, ...)
+    return bailNoThis(raw, ctx, ...)
   end
-  local thisArg, hooks, _, args = resolveInternal(self, "bail", ...)
-  local host = self.ctx.host
+  local thisArg, hooks, _, args = resolveInternal(self, raw, "bail", ...)
+  local host = ctx.host
   for _, hook in ipairs(hooks) do
     if not hook.removed then
       local result = invoke(host, hook, thisArg, args)
@@ -471,8 +481,9 @@ function EventsService:bail(...)
 end
 
 function EventsService:waterfall(...)
-  local thisArg, hooks, _, args = resolveInternal(self, "waterfall", ...)
-  local host = self.ctx.host
+  local raw, ctx = unwrapEvents(self)
+  local thisArg, hooks, _, args = resolveInternal(self, raw, "waterfall", ...)
+  local host = ctx.host
   local inner = args[args.n]
   args = table.pack(table.unpack(args, 1, args.n - 1))
   -- the terminal `inner` belongs to the caller of `waterfall`; it
@@ -505,19 +516,21 @@ end
 -- `parallel` / `serial` are async upstream (events.ts:108, :126): an error while
 -- resolving the dispatch rejects the returned Future
 function EventsService:parallel(...)
-  local ok, result = pcall(parallel, self, ...)
+  local raw, ctx = unwrapEvents(self)
+  local ok, result = pcall(parallel, self, raw, ctx, ...)
   if ok then
     return result
   end
-  return Future.reject(self.ctx.host, result)
+  return Future.reject(ctx.host, result)
 end
 
 function EventsService:serial(...)
-  local ok, result = pcall(serial, self, ...)
+  local raw, ctx = unwrapEvents(self)
+  local ok, result = pcall(serial, self, raw, ctx, ...)
   if ok then
     return result
   end
-  return Future.reject(self.ctx.host, result)
+  return Future.reject(ctx.host, result)
 end
 
 local function registerInternal(raw, ctx, lbl, name, callback, options)
@@ -597,7 +610,12 @@ function EventsService:on(name, listener, options)
         return future.runSync(host, scope, bound, ...)
       end
     end
-    local result = self:bail(ctx, "internal/listener", name, special, options)
+    local result
+    if getmetatable(raw) == EventsService and rawget(raw, "bail") == nil then
+      result = EventsService.bail(self, ctx, "internal/listener", name, special, options)
+    else
+      result = self:bail(ctx, "internal/listener", name, special, options)
+    end
     if result then
       return result
     end
@@ -618,13 +636,19 @@ function EventsService:on(name, listener, options)
 end
 
 function EventsService:once(name, listener, options)
-  local host = self.ctx.host
+  local raw, ctx = unwrapEvents(self)
+  local host = ctx.host
   local scope = future.capture(host)
   local dispose
-  dispose = self:on(name, function(...)
+  local function wrapper(...)
     dispose()
     return future.runSync(host, scope, listener, ...)
-  end, options)
+  end
+  if getmetatable(raw) == EventsService and rawget(raw, "on") == nil then
+    dispose = EventsService.on(self, name, wrapper, options)
+  else
+    dispose = self:on(name, wrapper, options)
+  end
   return dispose
 end
 

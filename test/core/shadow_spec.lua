@@ -442,4 +442,28 @@ describe("Traceable caller", function()
     expect(result.tag).to.equal("derived")
     expect(result.caller).to.equal(outerOrigin)
   end)
+
+  it("keeps withProp shadow overlays read-only when a traced method assigns to the tracked property", function()
+    local root = U.root()
+    local Svc = cordis.class("ReadOnlyShadow", Service)
+    function Svc:constructor(ctx)
+      Service.constructor(self, ctx, "ro")
+    end
+    function Svc:tryOverwrite()
+      self.ctx = "hijacked"
+      self.extra = "written"
+      return self.ctx
+    end
+
+    cordis.await(root:use(Svc))
+    local svc = root.ro
+    local originalCtx = svc.ctx
+    local returnedCtx
+    cordis.await(root:inject({ "ro" }, function(ctx)
+      returnedCtx = ctx.ro:tryOverwrite()
+    end))
+    expect(returnedCtx).never.to.equal("hijacked")
+    expect(svc.ctx).to.equal(originalCtx)
+    expect(svc.extra).to.equal("written")
+  end)
 end)

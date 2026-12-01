@@ -238,4 +238,64 @@ describe("Future regressions", function()
     F.tick(raw)
     expect(order).to.deep.equal({ "facade-1", "raw-1", "facade-2" })
   end)
+
+  it("stores single reactions without a _reactions array and releases Future.all results on early rejection", function()
+    local host = U.host()
+    local p, res = Future.withResolvers(host)
+    local derived = p:next(function(v)
+      return v + 1
+    end)
+    expect(p._reactions).to.equal(nil)
+    expect(derived._reactions).to.equal(nil)
+    res(41)
+    expect(derived:await()).to.equal(42)
+
+    -- Catch-only on fulfilled future must not fire onRejected
+    local rejCalled = false
+    expect(Future.resolve(host, "ok")
+      :catch(function()
+        rejCalled = true
+      end)
+      :await()).to.equal("ok")
+    expect(rejCalled).to.equal(false)
+
+    -- Future.all releases partial result tables immediately on rejection while another member stays pending
+    local f1, r1 = Future.withResolvers(host)
+    local f2, _, rej2 = Future.withResolvers(host)
+    local f3, r3 = Future.withResolvers(host)
+    local big = { payload = "large" }
+    local weak = setmetatable({ ref = big }, { __mode = "v" })
+    r1(big)
+    big = nil
+
+    local all = Future.all(host, { f1, f2, f3 })
+    f1, r1 = nil, nil
+    rej2("boom")
+    expect(all).to.reject("boom")
+    for _ = 1, 3 do
+      collectgarbage("collect")
+    end
+    expect(weak.ref).to.equal(nil)
+    r3("late")
+    U.sleep(0)
+  end)
+
+  it("detects wait cycles across single-reaction next() chains", function()
+    local host = U.host()
+    local gate = Future.withResolvers(host)
+    local holder = {}
+    local task = F.async(function()
+      return holder.derived:await()
+    end)
+    holder.derived = gate
+      :next(function()
+        return 1
+      end)
+      :next(function()
+        return 2
+      end)
+    local f = task()
+    F.addWaitDep(gate, f)
+    expect(f).to.reject("cannot await")
+  end)
 end)

@@ -180,6 +180,25 @@ RegistryService.__get.size = function(self)
   return self._internal:size()
 end
 
+local protoState = proto._state
+local getmetatable = getmetatable
+local rawget = rawget
+
+local function unwrapRegistry(self)
+  local s = protoState[self]
+  if s and s.handler then
+    local raw = s.target
+    if getmetatable(raw) == RegistryService then
+      local tc = s.context
+      local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
+      return raw, ctx
+    end
+  elseif getmetatable(self) == RegistryService then
+    return self, rawget(self, "ctx")
+  end
+  return self, self.ctx
+end
+
 function RegistryService:resolve(component)
   -- component.apply may throw
   local ok, result = pcall(function()
@@ -199,18 +218,22 @@ function RegistryService:resolve(component)
 end
 
 function RegistryService:_forward(component)
-  local key = self:resolve(component)
+  local raw = unwrapRegistry(self)
+  local directResolve = getmetatable(raw) == RegistryService and rawget(raw, "resolve") == nil
+  local key = directResolve and RegistryService.resolve(raw, component) or raw:resolve(component)
+  local aliases = raw._aliases
   while key do
-    local nxt = self._aliases[key]
+    local nxt = aliases[key]
     if not nxt then
       return key, component
     end
     component = nxt
-    key = self:resolve(nxt)
+    key = directResolve and RegistryService.resolve(raw, nxt) or raw:resolve(nxt)
   end
 end
 
 function RegistryService:_create(callback, component)
+  local raw = unwrapRegistry(self)
   local name = proto.get(component, "name", component)
   if name == "apply" or type(name) ~= "string" then
     name = nil
@@ -221,59 +244,63 @@ function RegistryService:_create(callback, component)
     fibers = DisposableList.new(),
     Config = proto.get(component, "Config", component),
   }
-  self._internal:set(callback, runtime)
+  raw._internal:set(callback, runtime)
   return runtime
 end
 
 function RegistryService:get(component)
-  local key = self:_forward(component)
-  return key and self._internal:get(key)
+  local raw = unwrapRegistry(self)
+  local key = raw:_forward(component)
+  return key and raw._internal:get(key)
 end
 
 function RegistryService:has(component)
-  local key = self:_forward(component)
-  return key ~= nil and self._internal:has(key)
+  local raw = unwrapRegistry(self)
+  local key = raw:_forward(component)
+  return key ~= nil and raw._internal:has(key)
 end
 
 function RegistryService:_unregister(runtime)
-  self._internal:delete(runtime.callback)
+  local raw = unwrapRegistry(self)
+  raw._internal:delete(runtime.callback)
 end
 
 function RegistryService:replace(oldComponent, newComponent)
-  local oldKey = self:_forward(oldComponent)
+  local raw = unwrapRegistry(self)
+  local oldKey = raw:_forward(oldComponent)
   if not oldKey then
     error(invalid(oldComponent), 2)
   end
-  local key = self:resolve(newComponent)
+  local key = raw:resolve(newComponent)
   if not key then
     error(invalid(newComponent), 2)
   end
 
-  local runtime = self._internal:get(oldKey)
+  local runtime = raw._internal:get(oldKey)
   local fibers = runtime and runtime.fibers:values() or {}
   if #fibers == 0 then
     -- `next` is an implementation of its own again
-    self._aliases[key] = nil
+    raw._aliases[key] = nil
     if not rawequal(oldKey, key) then
-      self._internal:delete(oldKey)
-      self._aliases[oldKey] = newComponent
+      raw._internal:delete(oldKey)
+      raw._aliases[oldKey] = newComponent
     end
     return fibers
   end
 
   local inject = Inject.resolve(proto.get(newComponent, "inject", newComponent))
   -- Re-resolve after user-code `inject` getter in case it mutated the registry.
-  oldKey = self:_forward(oldComponent)
+  oldKey = raw:_forward(oldComponent)
   if not oldKey then
     error(invalid(oldComponent), 2)
   end
-  key = self:resolve(newComponent)
+  key = raw:resolve(newComponent)
   if not key then
     error(invalid(newComponent), 2)
   end
-  runtime = self._internal:get(oldKey)
+  runtime = raw._internal:get(oldKey)
   fibers = runtime and runtime.fibers:values() or {}
-  local target = self._internal:get(key)
+  local target = raw._internal:get(key)
 
   local targetName, targetConfig
   if #fibers > 0 and not target then
@@ -283,24 +310,24 @@ function RegistryService:replace(oldComponent, newComponent)
     end
     targetConfig = proto.get(newComponent, "Config", newComponent)
     -- Re-resolve after user-code `name` / `Config` getters before mutating registry state.
-    oldKey = self:_forward(oldComponent)
+    oldKey = raw:_forward(oldComponent)
     if not oldKey then
       error(invalid(oldComponent), 2)
     end
-    key = self:resolve(newComponent)
+    key = raw:resolve(newComponent)
     if not key then
       error(invalid(newComponent), 2)
     end
-    runtime = self._internal:get(oldKey)
+    runtime = raw._internal:get(oldKey)
     fibers = runtime and runtime.fibers:values() or {}
-    target = self._internal:get(key)
+    target = raw._internal:get(key)
   end
 
   -- `next` is an implementation of its own again
-  self._aliases[key] = nil
+  raw._aliases[key] = nil
   if not rawequal(oldKey, key) then
-    self._internal:delete(oldKey)
-    self._aliases[oldKey] = newComponent
+    raw._internal:delete(oldKey)
+    raw._aliases[oldKey] = newComponent
   end
 
   if #fibers == 0 then
@@ -313,7 +340,7 @@ function RegistryService:replace(oldComponent, newComponent)
       fibers = DisposableList.new(),
       Config = targetConfig,
     }
-    self._internal:set(key, target)
+    raw._internal:set(key, target)
   end
 
   local expectedSeq = {}
@@ -390,7 +417,12 @@ function RegistryService:forEach(callback)
 end
 
 function RegistryService:inject(inject, callback)
-  return self:use({ inject = inject, apply = callback })
+  local raw = unwrapRegistry(self)
+  local opts = { inject = inject, apply = callback }
+  if getmetatable(raw) == RegistryService and rawget(raw, "use") == nil then
+    return RegistryService.use(self, opts)
+  end
+  return self:use(opts)
 end
 
 local function normalizeUseOptions(options)
@@ -408,7 +440,12 @@ end
 
 ---@deprecated Use `registry:use()` instead.
 function RegistryService:plugin(component, config, options)
-  return self:use(component, config, normalizeUseOptions(options))
+  local raw = unwrapRegistry(self)
+  local opts = normalizeUseOptions(options)
+  if getmetatable(raw) == RegistryService and rawget(raw, "use") == nil then
+    return RegistryService.use(self, component, config, opts)
+  end
+  return self:use(component, config, opts)
 end
 
 function RegistryService:use(component, config, options)

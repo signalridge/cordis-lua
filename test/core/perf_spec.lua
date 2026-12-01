@@ -863,9 +863,12 @@ describe("allocation and hot-path invariants", function()
     expect(wp2.a).to.equal(false)
     expect(wpNil.a).to.equal(1)
     expect(wpCtor.constructor).to.equal("orig")
+    expect(proto.set(wp1, "a", 99, wp1)).to.equal(false)
     wp1.a = 99
-    expect(t1.a).to.equal(99)
+    expect(t1.a).to.equal(1)
     expect(wp1.a).to.equal(10)
+    wp1.b = 42
+    expect(t1.b).to.equal(42)
   end)
 
   it(
@@ -1726,5 +1729,58 @@ describe("cordis hot-path storage and dispatch invariants", function()
     end)
     root.events:emit(allowedPlain, "watched/proxy-filter")
     expect(received).to.equal(1)
+  end)
+
+  it("unwraps built-in services safely while preserving custom overrides and useSite contexts", function()
+    local root = U.root()
+    local seen = {}
+    local f = cordis.await(root:use(function(ctx)
+      ctx:on("b/ev", function(v)
+        seen[#seen + 1] = "on:" .. tostring(v)
+        return v == "stop" and "bailed" or nil
+      end)
+      ctx:once("b/once", function(v)
+        seen[#seen + 1] = "once:" .. tostring(v)
+      end)
+      ctx:on("b/wf", function(v, nextFn)
+        return v + nextFn()
+      end)
+
+      expect(ctx.events:listenerCount("b/ev")).to.equal(1)
+      expect(ctx.events:listeners("b/ev")).to.have.length(1)
+      expect(ctx.events:bail("b/ev", "go")).to.equal(nil)
+      expect(ctx.events:bail("b/ev", "stop")).to.equal("bailed")
+      expect(ctx.events:waterfall("b/wf", 3, function()
+        return 4
+      end)).to.equal(7)
+      ctx.events:emit("b/once", 1)
+      ctx.events:emit("b/once", 2)
+
+      local disposeAcc = ctx.reflect:accessor("dynAcc", {
+        get = function()
+          return 123
+        end,
+      })
+      expect(ctx.dynAcc).to.equal(123)
+      disposeAcc()
+
+      local child = ctx.registry:inject({}, function() end)
+      expect(ctx.registry:has(child.runtime.callback)).to.equal(true)
+      expect(ctx.registry:get(child.runtime.callback)).to.equal(child.runtime)
+      local log = ctx.logger("svc")
+      log:info("ok")
+    end))
+
+    -- Custom override on built-in service instance is still respected
+    local rawEvents = root.events[cordis.symbols.original]
+    local origOn = rawget(rawEvents, "on")
+    rawset(rawEvents, "on", function()
+      return "override-on"
+    end)
+    expect(root.events:once("b/override", function() end)).to.equal("override-on")
+    rawset(rawEvents, "on", origOn)
+
+    expect(seen).to.deep.equal({ "on:go", "on:stop", "once:1" })
+    cordis.await(f:dispose())
   end)
 end)
