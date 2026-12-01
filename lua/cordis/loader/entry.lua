@@ -274,8 +274,14 @@ function Entry:_patchContext(diff)
   local Context = cordis.Context
   local config = self.options.config
   return utils.try(self.ctx.host, isolate.patchIsolate, self, function()
-    proto.setPrototypeOf(self.ctx, self.parent.ctx)
-    proto.setPrototypeOf(self._intercept, self.parent.ctx[Context.intercept])
+    local parentCtx = self.parent.ctx
+    if not rawequal(proto.getPrototypeOf(self.ctx), parentCtx) then
+      proto.setPrototypeOf(self.ctx, parentCtx)
+    end
+    local parentIntercept = parentCtx[Context.intercept]
+    if not rawequal(proto.getPrototypeOf(self._intercept), parentIntercept) then
+      proto.setPrototypeOf(self._intercept, parentIntercept)
+    end
     if self._holder then
       self:_hold(self._holder.fiber)
     end

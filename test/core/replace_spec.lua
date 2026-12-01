@@ -348,4 +348,53 @@ describe("registry.replace()", function()
     expect(root.registry.size).to.equal(0)
     expect(root.registry:has(nextC)).to.equal(false)
   end)
+
+  it(
+    "reuses runtime schema/name when components share an apply callback and replaces schema only on distinct apply",
+    function()
+      local root = U.root()
+      local function schema(tag)
+        return {
+          ["~standard"] = {
+            version = 1,
+            vendor = "test",
+            validate = function(v)
+              local out = { tag = tag }
+              for k, val in pairs(v or {}) do
+                out[k] = val
+              end
+              return { value = out }
+            end,
+          },
+        }
+      end
+      local seen = {}
+      local function sharedApply(_, cfg)
+        seen[#seen + 1] = cfg.tag
+      end
+
+      local first = { name = "first", Config = schema("s1"), apply = sharedApply }
+      local second = { name = "second", Config = schema("s2"), inject = {}, apply = sharedApply }
+      local f1 = cordis.await(root:use(first, {}))
+      local f2 = cordis.await(root:use(second, {}))
+      expect(f1.runtime).to.equal(f2.runtime)
+      expect(f1.runtime.name).to.equal("first")
+
+      -- Replacing with another table sharing `sharedApply` keeps `s1`
+      awaitAll(root.registry:replace(first, second))
+      expect(seen).to.deep.equal({ "s1", "s1", "s1", "s1" })
+
+      -- Replacing with a distinct `apply` swaps to the new schema
+      local third = {
+        name = "third",
+        Config = schema("s3"),
+        apply = function(_, cfg)
+          seen[#seen + 1] = cfg.tag
+        end,
+      }
+      awaitAll(root.registry:replace(second, third))
+      expect(seen).to.deep.equal({ "s1", "s1", "s1", "s1", "s3", "s3" })
+      expect(f1.runtime.name).to.equal("third")
+    end
+  )
 end)

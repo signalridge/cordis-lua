@@ -863,9 +863,12 @@ describe("allocation and hot-path invariants", function()
     expect(wp2.a).to.equal(false)
     expect(wpNil.a).to.equal(1)
     expect(wpCtor.constructor).to.equal("orig")
+    expect(proto.set(wp1, "a", 99, wp1)).to.equal(false)
     wp1.a = 99
-    expect(t1.a).to.equal(99)
+    expect(t1.a).to.equal(1)
     expect(wp1.a).to.equal(10)
+    wp1.b = 42
+    expect(t1.b).to.equal(42)
   end)
 
   it(
@@ -1726,5 +1729,237 @@ describe("cordis hot-path storage and dispatch invariants", function()
     end)
     root.events:emit(allowedPlain, "watched/proxy-filter")
     expect(received).to.equal(1)
+  end)
+
+  it("unwraps built-in services safely while preserving custom overrides and useSite contexts", function()
+    local root = U.root()
+    local seen = {}
+    local f = cordis.await(root:use(function(ctx)
+      ctx:on("b/ev", function(v)
+        seen[#seen + 1] = "on:" .. tostring(v)
+        return v == "stop" and "bailed" or nil
+      end)
+      ctx:once("b/once", function(v)
+        seen[#seen + 1] = "once:" .. tostring(v)
+      end)
+      ctx:on("b/wf", function(v, nextFn)
+        return v + nextFn()
+      end)
+
+      expect(ctx.events:listenerCount("b/ev")).to.equal(1)
+      expect(ctx.events:listeners("b/ev")).to.have.length(1)
+      expect(ctx.events:bail("b/ev", "go")).to.equal(nil)
+      expect(ctx.events:bail("b/ev", "stop")).to.equal("bailed")
+      expect(ctx.events:waterfall("b/wf", 3, function()
+        return 4
+      end)).to.equal(7)
+      ctx.events:emit("b/once", 1)
+      ctx.events:emit("b/once", 2)
+
+      local disposeAcc = ctx.reflect:accessor("dynAcc", {
+        get = function()
+          return 123
+        end,
+      })
+      expect(ctx.dynAcc).to.equal(123)
+      disposeAcc()
+
+      local child = ctx.registry:inject({}, function() end)
+      expect(ctx.registry:has(child.runtime.callback)).to.equal(true)
+      expect(ctx.registry:get(child.runtime.callback)).to.equal(child.runtime)
+      local log = ctx.logger("svc")
+      log:info("ok")
+    end))
+
+    -- Custom override on built-in service instance is still respected
+    local rawEvents = root.events[cordis.symbols.original]
+    local origOn = rawget(rawEvents, "on")
+    rawset(rawEvents, "on", function()
+      return "override-on"
+    end)
+    expect(root.events:once("b/override", function() end)).to.equal("override-on")
+    rawset(rawEvents, "on", origOn)
+
+    local origReg = rawget(rawEvents, "register")
+    rawset(rawEvents, "register", function()
+      return "override-register"
+    end)
+    expect(root.events:on("b/override-reg", function() end)).to.equal("override-register")
+    rawset(rawEvents, "register", origReg)
+
+    local rawReflect = root.reflect[cordis.symbols.original]
+    local origNotify = rawget(rawReflect, "notify")
+    rawset(rawReflect, "notify", function()
+      return "override-notify"
+    end)
+    expect(root.reflect:notify({ "x" })).to.equal("override-notify")
+    rawset(rawReflect, "notify", origNotify)
+
+    local origAccessor = getmetatable(rawReflect).accessor
+    local accCalls = 0
+    rawset(rawReflect, "accessor", function(s, name, opts)
+      accCalls = accCalls + 1
+      return origAccessor(s, name, opts)
+    end)
+    local dispMix = root:mixin("events", { emit = "mixEmitOverride" })
+    expect(accCalls).to.equal(1)
+    dispMix()
+    rawset(rawReflect, "accessor", nil)
+
+    local rawRegistry = root.registry[cordis.symbols.original]
+    local origUse = rawget(rawRegistry, "use")
+    rawset(rawRegistry, "use", function()
+      return "override-use"
+    end)
+    expect(root.registry:inject({}, function() end)).to.equal("override-use")
+    rawset(rawRegistry, "use", origUse)
+
+    -- useSite intercept & isolate propagation across unwrapped LoggerService, ReflectService, and RegistryService
+    local exportedNames = {}
+    local isoSym = cordis.symbol("iso-provide")
+    local isoChild = root:isolate("isoSvc", isoSym):intercept("logger", { name = "custom-log" })
+    local expDispose = isoChild.logger:exporter({
+      export = function(msg)
+        exportedNames[#exportedNames + 1] = msg.name .. ":" .. tostring(msg.args[1])
+      end,
+    })
+    isoChild.logger(""):info("hello")
+    isoChild.logger:info("shorthand")
+    local provDispose = isoChild.reflect:provide("isoSvc", { v = 7 })
+    expect(root.reflect:get("isoSvc")).to.equal(nil)
+    expect(isoChild.reflect:get("isoSvc").v).to.equal(7)
+    local repTarget = function() end
+    local repNext = function() end
+    local repFiber = cordis.await(isoChild.registry:use(repTarget))
+    isoChild.registry:replace(repTarget, repNext)
+    cordis.await(repFiber:await())
+    expect(repFiber.runtime.callback).to.equal(repNext)
+    provDispose()
+    expDispose()
+    expect(exportedNames).to.deep.equal({ ":hello", "custom-log:shorthand" })
+
+    -- Non-traceable proxy wrappers around built-in services are not unwrapped
+    local proxyEventsOn = trace.withProps(rawEvents, {
+      on = function()
+        return "proxied-on"
+      end,
+    })
+    local proxyEventsReg = trace.withProps(rawEvents, {
+      register = function()
+        return "proxied-register"
+      end,
+    })
+    expect(proxyEventsOn:once("b/proxied", function() end)).to.equal("proxied-on")
+    expect(proxyEventsReg:on("b/proxied", function() end)).to.equal("proxied-register")
+
+    local proxyRegUse = trace.withProps(rawRegistry, {
+      use = function()
+        return "proxied-reg-use"
+      end,
+    })
+    expect(proxyRegUse:inject({}, function() end)).to.equal("proxied-reg-use")
+    expect(proxyRegUse:plugin(function() end)).to.equal("proxied-reg-use")
+
+    local proxyForwardCalls = 0
+    local proxyRegForward = trace.withProps(rawRegistry, {
+      _forward = function()
+        proxyForwardCalls = proxyForwardCalls + 1
+        return nil
+      end,
+    })
+    expect(proxyRegForward:has(function() end)).to.equal(false)
+    expect(proxyRegForward:get(function() end)).to.equal(nil)
+    local okProxyForward = pcall(function()
+      proxyRegForward:use(function() end)
+    end)
+    expect(okProxyForward).to.equal(false)
+    expect(proxyForwardCalls).to.equal(3)
+
+    local proxyResolveCalls = 0
+    local proxyRegResolve = trace.withProps(rawRegistry, {
+      resolve = function()
+        proxyResolveCalls = proxyResolveCalls + 1
+        return nil
+      end,
+    })
+    expect(proxyRegResolve:has(function() end)).to.equal(false)
+    expect(proxyRegResolve:get(function() end)).to.equal(nil)
+    expect(proxyResolveCalls).to.equal(2)
+
+    -- Custom _forward / resolve overrides keep traceable self (so self.ctx == childCtx)
+    local childPlugin = root:plugin(function() end)
+    local childCtx = childPlugin.ctx
+    local targetOld = function() end
+    local targetNew = function() end
+    local repChild = cordis.await(childCtx.registry:use(targetOld))
+
+    local origForward = rawget(rawRegistry, "_forward")
+    local origResolve = rawget(rawRegistry, "resolve")
+    local forwardSeenCtx = {}
+    rawset(rawRegistry, "_forward", function(self, comp)
+      forwardSeenCtx[#forwardSeenCtx + 1] = self.ctx
+      return getmetatable(rawRegistry)._forward(self, comp)
+    end)
+    expect(childCtx.registry:has(targetOld)).to.equal(true)
+    expect(childCtx.registry:get(targetOld) ~= nil).to.equal(true)
+    childCtx.registry:replace(targetOld, targetNew)
+    cordis.await(repChild:await())
+    local usedByChild = cordis.await(childCtx.registry:use(function() end))
+    usedByChild:dispose()
+    rawset(rawRegistry, "_forward", origForward)
+    expect(#forwardSeenCtx).to.equal(6)
+    for i = 1, #forwardSeenCtx do
+      expect(rawequal(forwardSeenCtx[i], childCtx)).to.equal(true)
+    end
+
+    local resolveSeenCtx = {}
+    local targetOld2 = function() end
+    local targetNew2 = function() end
+    local repChild2 = cordis.await(childCtx.registry:use(targetOld2))
+    rawset(rawRegistry, "resolve", function(self, comp)
+      resolveSeenCtx[#resolveSeenCtx + 1] = self.ctx
+      return getmetatable(rawRegistry).resolve(self, comp)
+    end)
+    expect(childCtx.registry:has(targetOld2)).to.equal(true)
+    expect(childCtx.registry:get(targetOld2) ~= nil).to.equal(true)
+    childCtx.registry:replace(targetOld2, targetNew2)
+    cordis.await(repChild2:await())
+    local usedByChild2 = cordis.await(childCtx.registry:use(function() end))
+    usedByChild2:dispose()
+    rawset(rawRegistry, "resolve", origResolve)
+    expect(#resolveSeenCtx >= 5).to.equal(true)
+    for i = 1, #resolveSeenCtx do
+      expect(rawequal(resolveSeenCtx[i], childCtx)).to.equal(true)
+    end
+    childPlugin:dispose()
+
+    -- registry:has / registry:get evaluate component.apply getter at most once when returning nil or throwing
+    local getterCalls = 0
+    local nilApplyComp = setmetatable({}, {
+      __index = function(_, key)
+        if key == "apply" then
+          getterCalls = getterCalls + 1
+          return nil
+        end
+      end,
+    })
+    expect(root.registry:has(nilApplyComp)).to.equal(false)
+    expect(root.registry:get(nilApplyComp)).to.equal(nil)
+    expect(getterCalls).to.equal(2)
+
+    local errGetterCalls = 0
+    local errApplyComp = setmetatable({}, {
+      __index = function(_, key)
+        if key == "apply" then
+          errGetterCalls = errGetterCalls + 1
+          error("apply getter boom")
+        end
+      end,
+    })
+    expect(root.registry:has(errApplyComp)).to.equal(false)
+    expect(errGetterCalls).to.equal(1)
+
+    expect(seen).to.deep.equal({ "on:go", "on:stop", "once:1" })
+    cordis.await(f:dispose())
   end)
 end)

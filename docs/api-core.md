@@ -300,9 +300,16 @@ fields, methods, and internal events below:
 | `fiber.await()` | `fiber:await()` → Future of the fiber (waits for in-flight `inertia`, rejects with load error) |
 | `await ctx.use(x)` | `cordis.await(ctx:use(x))` → fiber, or raises |
 | `fiber.restart()` | `fiber:restart()` → Future |
-| `fiber.update(config, noSave)` | `fiber:update(config, noSave?)` → Future, or nil when an `internal/update` listener vetoed the restart |
+| `fiber.update(config, noSave)` | `fiber:update(config, noSave?)` → Future, or nil when an `internal/update` listener vetoed the restart (raises on root fiber) |
 | `fiber.effect` / `leak` / `getEffects` / `assertActive` | `fiber:effect(...)` / `fiber:leak(dispose)` / `fiber:getEffects()` / `fiber:assertActive()` |
 | (Lua only) | `fiber.error` (read-only getter) / `fiber:pending()` → array of missing inject names |
+
+`fiber:update(config, noSave?)` validates `config` (including `Config` schema
+validation on `PENDING`, `FAILED`, and unloading fibers) before committing or
+updating `fiber.config`; an invalid config raises `ValidationError` and leaves
+`fiber.config` unchanged. Calling `update()` on the root fiber (which has no
+component `runtime`) raises `cannot update config on root fiber` (use
+`root.fiber:restart()` or `root.fiber:dispose()` to restart the root tree).
 
 Upstream lifecycle fixes adopted in `cordis-lua` ([deviations.md](deviations.md#fix-type-deviations)):
 the effect wrapper is registered before `execute` runs; `fiber:assertActive()`
@@ -351,6 +358,11 @@ Internal events, with listener parameters in Lua:
 | `internal/listener` | bail with thisArg | `(ctx, name, listener, options)` |
 | `internal/dispatch` | emit | `(mode, name, args, thisArg)` |
 
+`internal/dispatch` receives a shallow copy of the packed argument list
+(`{ ..., n = count }`) for non-`internal/*` dispatches: mutating `args` inside
+an `internal/dispatch` observer does not alter the arguments delivered to the
+target event's listeners or returned by `events:resolve` (table values inside
+`args` remain shared references).
 `waterfall`'s `next()` raises `next() called multiple times` on reuse (any
 extra arguments passed to `next` are ignored).
 `parallel` resolves to `nil` when every listener settles. If one or more
@@ -420,6 +432,17 @@ Static metadata on the component: `name`, `Config`, `inject`, `provide`,
 `intercept`.
 
 `runtime`: `{ name, callback, fibers = DisposableList, Config }`.
+
+Table components are keyed in `registry` by their `apply` callback
+(`runtime.callback`), matching upstream. The first registration of an `apply`
+function fixes `runtime.name` and `runtime.Config`; later `use()` calls sharing
+the same `apply` function reuse that `runtime` (while resolving `inject` and
+`intercept` per fiber). Likewise, `registry:replace(old, new)` creates or
+switches to a new `runtime` (and `Config` schema) only when `new` resolves to a
+different `apply` key; replacing with another table sharing the same `apply`
+keeps the existing `runtime` (`Config` and `name`) and reloads the fibers with
+the new `inject`. Supply a distinct `apply` function (or class) when a new
+`Config` schema or `name` is needed.
 
 Config validation is Standard Schema: `Config["~standard"].validate(value)`
 returns `{ value = v }` or `{ issues = { { message, path? }, ... } }`;

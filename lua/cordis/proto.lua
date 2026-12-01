@@ -588,6 +588,9 @@ end
 function M.setPrototypeOf(o, p)
   local s = state[o]
   assert(s and not s.handler, "setPrototypeOf: not a plain object")
+  if rawequal(s.proto, p) then
+    return o
+  end
   if p ~= nil then
     local cur = p
     local seen = {}

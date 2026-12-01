@@ -235,4 +235,80 @@ describe("Association", function()
     local X = cordis.class("X")
     root.foo:bar(X)
   end)
+
+  it("re-resolves service associations when tracker metadata changes on a cached proxy", function()
+    local root = U.root()
+    local tracker = { property = "ctx" }
+    local target = { [Service.tracker] = tracker, ctx = root, raw = "own" }
+
+    root:provide("svcA.alpha", "from-a")
+    root:provide("svcB.beta", "from-b")
+    root:provide("svcB.prop", "initial-b")
+
+    local proxy
+    local rootProxy = root.reflect:trace(target)
+    cordis.await(root:inject({ "svcA.alpha", "svcB.beta", "svcB.prop" }, function(ctx)
+      proxy = ctx.reflect:trace(target)
+      -- Initially no `associate`: reads plain property or nil
+      expect(proxy.raw).to.equal("own")
+      expect(proxy.alpha).to.equal(nil)
+
+      -- Enable `associate = "svcA"` on the same tracker table
+      tracker.associate = "svcA"
+      expect(proxy.alpha).to.equal("from-a")
+
+      -- Switch `associate` to `"svcB"`: old `"svcA.alpha"` must not resolve, new `"svcB.*"` must
+      tracker.associate = "svcB"
+      expect(proxy.alpha).to.equal(nil)
+      expect(proxy.beta).to.equal("from-b")
+      rootProxy.prop = "updated-b"
+      expect(ctx["svcB.prop"]).to.equal("updated-b")
+
+      -- Clear `associate`: associated lookups stop resolving
+      tracker.associate = nil
+      expect(proxy.beta).to.equal(nil)
+    end))
+  end)
+
+  it("invalidates cached shadows and shadow methods when tracker.property or tracker.noShadow mutates", function()
+    local root = U.root()
+    local c1 = root:extend({ tag = "c1" })
+    local c2 = root:extend({ tag = "c2" })
+    local tracker = { property = "ctx" }
+    local target = {
+      [Service.tracker] = tracker,
+      ctx = c1,
+      alt = c2,
+      probe = function(self)
+        return self[cordis.symbols.caller], self.ctx and self.ctx[cordis.symbols.shadow]
+      end,
+    }
+
+    cordis.await(root:inject({}, function(ctx)
+      local proxy = ctx.reflect:trace(target)
+      -- Warm shadow method cache under property="ctx", noShadow=nil
+      local caller1, shadow1 = proxy:probe()
+      expect(caller1).to.equal(ctx)
+      expect(shadow1).to.equal(c1)
+      expect(proxy.ctx).to.equal(ctx)
+
+      -- Mutate tracker.property to "alt"
+      tracker.property = "alt"
+      expect(proxy.alt).to.equal(ctx)
+      target.probe = function(self)
+        return self[cordis.symbols.caller], self.alt and self.alt[cordis.symbols.shadow], rawequal(self, proxy)
+      end
+      local caller2, shadow2, isSelf2 = proxy:probe()
+      expect(caller2).to.equal(ctx)
+      expect(shadow2).to.equal(c2)
+      expect(isSelf2).to.equal(false)
+
+      -- Mutate tracker.noShadow to true
+      tracker.noShadow = true
+      local caller3, shadow3, isSelf3 = proxy:probe()
+      expect(caller3).to.equal(ctx)
+      expect(shadow3).to.equal(nil)
+      expect(isSelf3).to.equal(true)
+    end))
+  end)
 end)

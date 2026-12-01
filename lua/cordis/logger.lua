@@ -419,6 +419,24 @@ end
 local LoggerService = class("LoggerService")
 M.LoggerService = LoggerService
 
+local protoState = proto._state
+local TRACEABLE_HANDLER = trace._TRACEABLE_HANDLER
+
+local function unwrapLogger(self)
+  local s = protoState[self]
+  if s and rawequal(s.handler, TRACEABLE_HANDLER) then
+    local raw = s.target
+    if rawequal(getmetatable(raw), LoggerService) then
+      local tc = s.context
+      local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
+      return raw, ctx
+    end
+  elseif rawequal(getmetatable(self), LoggerService) then
+    return self, rawget(self, "ctx")
+  end
+  return self, self.ctx
+end
+
 function LoggerService:constructor(ctx)
   local tracker = { property = "ctx", noShadow = true }
   self.bufferSize = 1000
@@ -455,28 +473,29 @@ function LoggerService.__call(self, ...)
 end
 
 function LoggerService:exporter(exporter)
-  local this = self
-  local host = self.ctx.host
+  local raw, ctx = unwrapLogger(self)
+  local host = ctx.host
   local scope = future.capture(host)
-  return self.ctx:effect(function()
-    this._snExporter = this._snExporter + 1
-    local id = this._snExporter
-    this.exporters:set(id, exporter)
+  return ctx:effect(function()
+    raw._snExporter = raw._snExporter + 1
+    local id = raw._snExporter
+    raw.exporters:set(id, exporter)
     if scope then
-      this._exporterScopes[id] = scope
+      raw._exporterScopes[id] = scope
     end
     return future.internal(function()
-      this._exporterScopes[id] = nil
-      return this.exporters:delete(id)
+      raw._exporterScopes[id] = nil
+      return raw.exporters:delete(id)
     end)
   end, "ctx.logger.exporter()")
 end
 
 LoggerService[S.invoke] = function(self, name)
   local Service = require("cordis.service")
+  local raw, ctx = unwrapLogger(self)
   local caller = self[S.caller]
   local config = Service[S.resolveIntercept](self)
-  local fiber = (caller or self.ctx).fiber
+  local fiber = (caller or ctx).fiber
   if name == nil then
     name = config.name
   end
@@ -487,7 +506,7 @@ LoggerService[S.invoke] = function(self, name)
     name = name,
     level = config.level,
     meta = { fiber = weakRef(fiber) },
-  }, self)
+  }, rawequal(getmetatable(raw), LoggerService) and raw or self)
 end
 
 for _, type_ in ipairs({ "error", "info", "warn", "debug" }) do

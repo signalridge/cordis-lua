@@ -357,6 +357,32 @@ end
 M.addWaitDep = addWaitDep
 M.removeWaitDep = removeWaitDep
 
+local waitGuardPool = {}
+local WAIT_DEP_GUARD_MT = {
+  __close = function(guard)
+    local f, co = guard[1], guard[2]
+    guard[1], guard[2] = nil, nil
+    removeWaitDep(f, co)
+    if #waitGuardPool < 32 then
+      waitGuardPool[#waitGuardPool + 1] = guard
+    end
+  end,
+}
+
+local function acquireWaitGuard(f, co)
+  addWaitDep(f, co)
+  local n = #waitGuardPool
+  local guard
+  if n > 0 then
+    guard = waitGuardPool[n]
+    waitGuardPool[n] = nil
+  else
+    guard = setmetatable({}, WAIT_DEP_GUARD_MT)
+  end
+  guard[1], guard[2] = f, co
+  return guard
+end
+
 ---@class cordis.Future
 local Future = {}
 Future.__index = Future
@@ -433,14 +459,31 @@ local function startDrainer(host, q)
     drainers[me] = q
     local h = q.head
     while h <= q.tail do
-      local j, argc, a, b = q[h], q[h + 1], q[h + 2], q[h + 3]
-      q[h], q[h + 1], q[h + 2], q[h + 3] = nil, nil, nil, nil
-      h = h + 4
-      q.head = h
+      local j, argc = q[h], q[h + 1]
       local ok, err
-      if argc == 2 then
-        ok, err = pcall(j, a, b)
+      if argc == 7 then
+        local a, b, c, d, e, g, k = q[h + 2], q[h + 3], q[h + 4], q[h + 5], q[h + 6], q[h + 7], q[h + 8]
+        q[h], q[h + 1], q[h + 2], q[h + 3], q[h + 4], q[h + 5], q[h + 6], q[h + 7], q[h + 8] =
+          nil, nil, nil, nil, nil, nil, nil, nil, nil
+        h = h + 9
+        q.head = h
+        ok, err = pcall(j, a, b, c, d, e, g, k)
+      elseif argc == 3 then
+        local a, b, c = q[h + 2], q[h + 3], q[h + 4]
+        q[h], q[h + 1], q[h + 2], q[h + 3], q[h + 4] = nil, nil, nil, nil, nil
+        h = h + 5
+        q.head = h
+        ok, err = pcall(j, a, b, c)
+      elseif argc == 1 then
+        local a = q[h + 2]
+        q[h], q[h + 1], q[h + 2] = nil, nil, nil
+        h = h + 3
+        q.head = h
+        ok, err = pcall(j, a)
       else
+        q[h], q[h + 1] = nil, nil
+        h = h + 2
+        q.head = h
         ok, err = pcall(j)
       end
       if not ok then
@@ -461,19 +504,51 @@ local function startDrainer(host, q)
   end)
 end
 
-local function enqueueJob(host, job, argc, a, b)
+local function ensureQueue(host)
   local key = root(host)
   local q = queues[key]
   if not q then
     q = { head = 1, tail = 0, scheduled = false, host = key }
     queues[key] = q
   end
+  return key, q
+end
+
+local function enqueue0(host, job)
+  local key, q = ensureQueue(host)
   local t = q.tail
-  q[t + 1] = job
-  q[t + 2] = argc or 0
-  q[t + 3] = a
-  q[t + 4] = b
-  q.tail = t + 4
+  q[t + 1], q[t + 2] = job, 0
+  q.tail = t + 2
+  if not q.scheduled then
+    startDrainer(key, q)
+  end
+end
+
+local function enqueue1(host, job, a)
+  local key, q = ensureQueue(host)
+  local t = q.tail
+  q[t + 1], q[t + 2], q[t + 3] = job, 1, a
+  q.tail = t + 3
+  if not q.scheduled then
+    startDrainer(key, q)
+  end
+end
+
+local function enqueue3(host, job, a, b, c)
+  local key, q = ensureQueue(host)
+  local t = q.tail
+  q[t + 1], q[t + 2], q[t + 3], q[t + 4], q[t + 5] = job, 3, a, b, c
+  q.tail = t + 5
+  if not q.scheduled then
+    startDrainer(key, q)
+  end
+end
+
+local function enqueue7(host, job, a, b, c, d, e, g, k)
+  local key, q = ensureQueue(host)
+  local t = q.tail
+  q[t + 1], q[t + 2], q[t + 3], q[t + 4], q[t + 5], q[t + 6], q[t + 7], q[t + 8], q[t + 9] = job, 7, a, b, c, d, e, g, k
+  q.tail = t + 9
   if not q.scheduled then
     startDrainer(key, q)
   end
@@ -493,7 +568,7 @@ local function release()
 end
 M.release = release
 function M.queueMicrotask(host, job)
-  enqueueJob(host, job, 0)
+  enqueue0(host, job)
 end
 
 -- execution contexts -------------------------------------------
@@ -556,14 +631,11 @@ local function startTask(host, scope, callFn, fn, ...)
     started = true
     taskCo = coroutine.running()
     taskHosts[taskCo] = host
-    addWaitDep(f, taskCo)
-    local _ <close> = setmetatable({
-      function()
-        removeWaitDep(f, taskCo)
-      end,
-    }, CLOSE_MT)
-    local ok, result = pcall(callFn, host, fn, table.unpack(args, 1, args.n))
-    removeWaitDep(f, taskCo)
+    local ok, result
+    do
+      local _ <close> = acquireWaitGuard(f, taskCo)
+      ok, result = pcall(callFn, host, fn, table.unpack(args, 1, args.n))
+    end
     done = true
     if ok then
       resolve(result)
@@ -644,7 +716,27 @@ end
 
 -- construction ----------------------------------------------------------------
 
-local function settle(self, state, value)
+local ADOPT = {}
+local WAITER = {}
+
+local function openLatch(latch)
+  latch:open()
+end
+
+local runNextReaction
+local settle
+
+local function dispatchReaction(host, parent, r1, r2, r3, r4, state, value)
+  if rawequal(r2, WAITER) then
+    enqueue1(host, openLatch, r1)
+  elseif rawequal(r2, ADOPT) then
+    enqueue3(host, settle, r1, state, value)
+  else
+    enqueue7(host, runNextReaction, r1, parent, r2, r3, r4, state, value)
+  end
+end
+
+function settle(self, state, value)
   if self._state ~= PENDING then
     return
   end
@@ -665,25 +757,41 @@ local function settle(self, state, value)
   self._waitCycleErr = nil
   self._drainOnAwait = nil
   unwatchCycle(self)
-  local reactions = self._reactions
-  if reactions then
+  if self._r1 ~= nil then
+    local r1, r2, r3, r4 = self._r1, self._r2, self._r3, self._r4
+    self._r1, self._r2, self._r3, self._r4 = nil, nil, nil, nil
+    dispatchReaction(self._host, self, r1, r2, r3, r4, state, value)
+  elseif self._reactions then
+    local reactions = self._reactions
     self._reactions = nil
-    for i = 1, #reactions do
-      enqueueJob(self._host, reactions[i], 2, state, value)
+    for i = 1, reactions.n, 4 do
+      local r1 = reactions[i]
+      if r1 ~= nil then
+        dispatchReaction(self._host, self, r1, reactions[i + 1], reactions[i + 2], reactions[i + 3], state, value)
+      end
     end
   end
 end
 
-local function subscribe(self, reaction)
+local function subscribe(self, r1, r2, r3, r4)
   if self._state == PENDING then
     local reactions = self._reactions
     if reactions then
-      reactions[#reactions + 1] = reaction
+      local n = reactions.n
+      reactions[n + 1] = r1
+      reactions[n + 2] = r2
+      reactions[n + 3] = r3
+      reactions[n + 4] = r4
+      reactions.n = n + 4
+      reactions.live = reactions.live + 1
+    elseif self._r1 ~= nil then
+      self._reactions = { self._r1, self._r2, self._r3, self._r4, r1, r2, r3, r4, n = 8, live = 2 }
+      self._r1, self._r2, self._r3, self._r4 = nil, nil, nil, nil
     else
-      self._reactions = { reaction }
+      self._r1, self._r2, self._r3, self._r4 = r1, r2, r3, r4
     end
   else
-    enqueueJob(self._host, reaction, 2, self._state, self._value)
+    dispatchReaction(self._host, self, r1, r2, r3, r4, self._state, self._value)
   end
 end
 
@@ -698,10 +806,12 @@ local function resolveWith(self, value)
     self._locked = true
     self._handled = true
     value._handled = true
-    addWaitDep(self, value)
-    subscribe(value, function(state, v)
-      settle(self, state, v)
-    end)
+    if value._state == PENDING then
+      addWaitDep(self, value)
+      subscribe(value, self, ADOPT)
+    else
+      enqueue3(value._host, settle, self, value._state, value._value)
+    end
     return
   end
   -- thenables (fibers, effect disposers): `__future(x)` gives the Future to
@@ -718,10 +828,12 @@ local function resolveWith(self, value)
       return settle(self, REJECTED, "cannot resolve a future with itself")
     end
     fut._handled = true
-    addWaitDep(self, fut)
-    subscribe(fut, function(state, v)
-      settle(self, state, v)
-    end)
+    if fut._state == PENDING then
+      addWaitDep(self, fut)
+      subscribe(fut, self, ADOPT)
+    else
+      enqueue3(fut._host, settle, self, fut._state, fut._value)
+    end
     return
   end
   settle(self, FULFILLED, value)
@@ -800,43 +912,48 @@ end
 
 -- chaining --------------------------------------------------------------------
 
+function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value)
+  if parent then
+    removeWaitDep(f, parent)
+  end
+  local handler
+  if state == FULFILLED then
+    handler = onFulfilled
+  else
+    handler = onRejected
+  end
+  if handler == nil then
+    settle(f, state, value)
+    return
+  end
+  local runnerCo = coroutine.running()
+  local ok, result
+  do
+    local _ <close> = acquireWaitGuard(f, runnerCo)
+    if scope then
+      ok, result = pcall(M.run, f._host, scope, handler, value)
+    else
+      ok, result = pcall(handler, value)
+    end
+  end
+  if ok then
+    resolveWith(f, result)
+  else
+    rejectWith(f, result)
+  end
+end
+
 ---`then` is a Lua keyword, so it is spelled `next`.
 -- `next` without capturing: for the library's own bookkeeping reactions
 function Future:_next(onFulfilled, onRejected)
   local f = create(self._host)
   self._handled = true
-  addWaitDep(f, self)
-  subscribe(self, function(state, value)
-    removeWaitDep(f, self)
-    local handler
-    if state == FULFILLED then
-      handler = onFulfilled
-    else
-      handler = onRejected
-    end
-    if handler == nil then
-      if state == FULFILLED then
-        settle(f, FULFILLED, value)
-      else
-        settle(f, REJECTED, value)
-      end
-      return
-    end
-    local runnerCo = coroutine.running()
-    addWaitDep(f, runnerCo)
-    local _ <close> = setmetatable({
-      function()
-        removeWaitDep(f, runnerCo)
-      end,
-    }, CLOSE_MT)
-    local ok, result = pcall(handler, value)
-    removeWaitDep(f, runnerCo)
-    if ok then
-      resolveWith(f, result)
-    else
-      rejectWith(f, result)
-    end
-  end)
+  if self._state == PENDING then
+    addWaitDep(f, self)
+    subscribe(self, f, onFulfilled, onRejected)
+  else
+    enqueue7(self._host, runNextReaction, f, nil, onFulfilled, onRejected, nil, self._state, self._value)
+  end
   return f
 end
 
@@ -845,16 +962,15 @@ end
 function Future:next(onFulfilled, onRejected)
   local host = self._host
   local scope = M.capture(host)
-  if scope then
-    local f, g = onFulfilled, onRejected
-    onFulfilled = f and function(value)
-      return M.run(host, scope, f, value)
-    end
-    onRejected = g and function(reason)
-      return M.run(host, scope, g, reason)
-    end
+  local f = create(host)
+  self._handled = true
+  if self._state == PENDING then
+    addWaitDep(f, self)
+    subscribe(self, f, onFulfilled, onRejected, scope)
+  else
+    enqueue7(host, runNextReaction, f, nil, onFulfilled, onRejected, scope, self._state, self._value)
   end
-  return self:_next(onFulfilled, onRejected)
+  return f
 end
 
 function Future:catch(onRejected)
@@ -875,14 +991,11 @@ function Future:finally(onFinally)
   local p = self:next(function(value)
     removeWaitDep(out, self)
     local runnerCo = coroutine.running()
-    addWaitDep(out, runnerCo)
-    local _ <close> = setmetatable({
-      function()
-        removeWaitDep(out, runnerCo)
-      end,
-    }, CLOSE_MT)
-    local res = Future.resolve(host, onFinally())
-    removeWaitDep(out, runnerCo)
+    local res
+    do
+      local _ <close> = acquireWaitGuard(out, runnerCo)
+      res = Future.resolve(host, onFinally())
+    end
     addWaitDep(out, res)
     return res:_next(function()
       settle(out, FULFILLED, value)
@@ -892,14 +1005,11 @@ function Future:finally(onFinally)
   end, function(reason)
     removeWaitDep(out, self)
     local runnerCo = coroutine.running()
-    addWaitDep(out, runnerCo)
-    local _ <close> = setmetatable({
-      function()
-        removeWaitDep(out, runnerCo)
-      end,
-    }, CLOSE_MT)
-    local res = Future.resolve(host, onFinally())
-    removeWaitDep(out, runnerCo)
+    local res
+    do
+      local _ <close> = acquireWaitGuard(out, runnerCo)
+      res = Future.resolve(host, onFinally())
+    end
     addWaitDep(out, res)
     return res:_next(function()
       settle(out, REJECTED, reason)
@@ -949,10 +1059,7 @@ function Future:await()
       do
         -- a latch the waiting task can wait on: its own host's, when known
         local latch = (taskHosts[co] or self._host).latch()
-        local function onSettle()
-          latch:open()
-        end
-        subscribe(self, onSettle)
+        subscribe(self, latch, WAITER)
         awaitingFuture[co] = self
         awaitLatch[co] = latch
         blockedCount = blockedCount + 1
@@ -966,16 +1073,44 @@ function Future:await()
               decInCount(self)
             end
             awaitCycleErr[co] = nil
-            if self._state == PENDING and self._reactions then
-              local reactions = self._reactions
-              for i = #reactions, 1, -1 do
-                if reactions[i] == onSettle then
-                  table.remove(reactions, i)
-                  break
+            if self._state == PENDING then
+              if rawequal(self._r1, latch) and rawequal(self._r2, WAITER) then
+                self._r1, self._r2, self._r3, self._r4 = nil, nil, nil, nil
+              elseif self._reactions then
+                local reactions = self._reactions
+                for i = reactions.n - 3, 1, -4 do
+                  if rawequal(reactions[i], latch) and rawequal(reactions[i + 1], WAITER) then
+                    reactions[i], reactions[i + 1], reactions[i + 2], reactions[i + 3] = nil, nil, nil, nil
+                    local live = reactions.live - 1
+                    reactions.live = live
+                    if live == 0 then
+                      self._reactions = nil
+                    else
+                      local n = reactions.n
+                      while n > 0 and reactions[n - 3] == nil do
+                        n = n - 4
+                      end
+                      reactions.n = n
+                      if n > 8 and live * 8 <= n then
+                        local compact = { live = live }
+                        local w = 0
+                        for j = 1, n, 4 do
+                          local r1 = reactions[j]
+                          if r1 ~= nil then
+                            compact[w + 1] = r1
+                            compact[w + 2] = reactions[j + 1]
+                            compact[w + 3] = reactions[j + 2]
+                            compact[w + 4] = reactions[j + 3]
+                            w = w + 4
+                          end
+                        end
+                        compact.n = w
+                        self._reactions = compact
+                      end
+                    end
+                    break
+                  end
                 end
-              end
-              if #reactions == 0 then
-                self._reactions = nil
               end
             end
           end,
@@ -995,9 +1130,7 @@ end
 ---`await Promise.resolve()`). Works on eager and deferred hosts alike.
 function M.tick(host)
   local latch = host.latch()
-  enqueueJob(host, function()
-    latch:open()
-  end)
+  enqueue1(host, openLatch, latch)
   release()
   latch:wait()
 end
@@ -1027,19 +1160,26 @@ function Future.all(host, list)
     if fut._state == REJECTED or fut._hasRejected then
       hasRejected = true
       f._hasRejected = true
+      results = nil
     elseif not hasRejected and fut._state == PENDING then
       pendingFuts = pendingFuts or {}
       pendingFuts[#pendingFuts + 1] = fut
     end
     fut:_next(function(v)
       removeWaitDep(f, fut)
+      if not results then
+        return
+      end
       results[i] = v
       remaining = remaining - 1
       if remaining == 0 then
-        resolve(results)
+        local out = results
+        results = nil
+        resolve(out)
       end
     end, function(err)
       removeWaitDep(f, fut)
+      results = nil
       reject(err)
     end)
   end
@@ -1063,7 +1203,9 @@ function Future.allSettled(host, list)
     results[i] = r
     remaining = remaining - 1
     if remaining == 0 then
-      resolve(results)
+      local out = results
+      results = nil
+      resolve(out)
     end
   end
   for i = 1, n do
@@ -1155,14 +1297,11 @@ function AsyncFunction:spawn(host, ...)
   local f, resolve, reject = Future.withResolvers(host)
   M.spawn(host, function()
     local childCo = coroutine.running()
-    addWaitDep(f, childCo)
-    local _ <close> = setmetatable({
-      function()
-        removeWaitDep(f, childCo)
-      end,
-    }, CLOSE_MT)
-    local ok, result = pcall(fn, table.unpack(args, 1, args.n))
-    removeWaitDep(f, childCo)
+    local ok, result
+    do
+      local _ <close> = acquireWaitGuard(f, childCo)
+      ok, result = pcall(fn, table.unpack(args, 1, args.n))
+    end
     if ok then
       resolve(result)
     else

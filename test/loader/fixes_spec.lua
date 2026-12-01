@@ -941,4 +941,129 @@ describe("loader P1 lifecycle fixes: #8, #12", function()
     expect(cleaned).to.equal(true)
     expect(settled).to.equal(true)
   end)
+
+  it("normalizes cordis.null optional entry IDs to generated string IDs", function()
+    local _, loader = T.setup()
+    local plug = loader:mock("plug", function() end)
+
+    local id1 = loader:create({ id = cordis.null, name = "plug" }):await()
+    local id2 = loader:create({ id = cordis.null, name = "plug" }):await()
+    loader:await():await()
+
+    expect(type(id1)).to.equal("string")
+    expect(type(id2)).to.equal("string")
+    expect(id1 ~= id2).to.equal(true)
+    expect(loader.store[cordis.null]).to.equal(nil)
+    expect(loader.store[id1].options.id).to.equal(id1)
+    expect(loader.store[id2].options.id).to.equal(id2)
+    expect(plug).to.have.length(2)
+
+    -- EntryGroup:update also treats cordis.null IDs as anonymous rather than colliding
+    loader:read({ { id = cordis.null, name = "plug" }, { id = cordis.null, name = "plug" } }):await()
+    loader:await():await()
+    expect(loader.store[cordis.null]).to.equal(nil)
+    expect(type(loader.data[1].id)).to.equal("string")
+    expect(type(loader.data[2].id)).to.equal("string")
+    expect(loader.data[1].id ~= loader.data[2].id).to.equal(true)
+  end)
+
+  it(
+    "skips redundant proto.setPrototypeOf calls in Entry:_patchContext when parent prototypes are unchanged",
+    function()
+      local root, loader = T.setup()
+      loader:mock("plug", function() end)
+      local resolveEpoch = require("cordis.resolve_epoch")
+
+      local id = loader:create({ id = "same-parent", name = "plug", config = { n = 1 } }):await()
+      loader:await():await()
+      local entry = loader.store[id]
+
+      local calls = 0
+      local origSetProto = proto.setPrototypeOf
+      proto.setPrototypeOf = function(o, p)
+        if rawequal(o, entry.ctx) or rawequal(o, entry._intercept) then
+          calls = calls + 1
+        end
+        return origSetProto(o, p)
+      end
+      local ok, err = pcall(function()
+        local peBefore = proto._protoEpoch.n
+        local cvBefore = proto._ctxVersion.n
+        local reBefore = resolveEpoch.n
+        -- Calling setPrototypeOf with the same prototype is also a no-op
+        proto.setPrototypeOf(entry.ctx, proto.getPrototypeOf(entry.ctx))
+        expect(proto._protoEpoch.n).to.equal(peBefore)
+        expect(proto._ctxVersion.n).to.equal(cvBefore)
+        expect(resolveEpoch.n).to.equal(reBefore)
+
+        calls = 0
+        loader:update(id, { config = { n = 2 } }):await()
+        loader:await():await()
+        expect(calls).to.equal(0)
+
+        -- Moving into a group does re-parent self.ctx and self._intercept
+        local gid = loader:create({ id = "grp", name = "@cordisjs/group", group = true, config = {} }):await()
+        loader:update(id, {}, gid):await()
+        loader:await():await()
+        expect(calls).to.equal(2)
+        expect(rawequal(proto.getPrototypeOf(entry.ctx), loader.store[gid].subgroup.ctx)).to.equal(true)
+      end)
+      proto.setPrototypeOf = origSetProto
+      if not ok then
+        error(err, 0)
+      end
+      expect(root.registry.size >= 0).to.equal(true)
+    end
+  )
+
+  it("evaluates Lua expressions against Config schema when updating a FAILED loader entry", function()
+    local root, loader = T.setup()
+    root.logger.error = require("kit.spy").fn()
+    local fail = true
+    local seen = {}
+    local Config = {
+      ["~standard"] = {
+        version = 1,
+        vendor = "test",
+        validate = function(value)
+          if value and type(value.value) == "number" and value.value > 0 then
+            return { value = value }
+          end
+          return { issues = { { message = "value must be a positive number" } } }
+        end,
+      },
+    }
+
+    loader:mock("provider", function(ctx)
+      ctx:provide("foo", { value = 42, bad = -1 })
+    end)
+    local consumer = loader:mock("consumer", function(_, cfg)
+      seen[#seen + 1] = cfg.value
+      if fail then
+        error(cordis.Error.new("boom"))
+      end
+    end)
+    consumer.Config = Config
+
+    loader
+      :read({
+        { id = "1", name = "consumer", inject = { "foo" }, config = { value = expr("foo.value") } },
+        { id = "2", name = "provider" },
+      })
+      :await()
+    loader:await():await()
+    expect(loader:expectFiber("1").state).to.equal(FiberState.FAILED)
+
+    -- Invalid evaluated expression is rejected before modifying fiber.config
+    expect(loader:update("1", { config = { value = expr("foo.bad") } })).to.reject("value must be a positive number")
+    expect(loader:expectFiber("1").state).to.equal(FiberState.FAILED)
+    expect(loader:expectFiber("1").config).to.deep.equal({ value = expr("foo.value") })
+
+    -- Valid evaluated expression passes schema validation and recovers
+    fail = false
+    loader:update("1", { config = { value = expr("foo.value") } }):await()
+    loader:await():await()
+    expect(loader:expectFiber("1").state).to.equal(FiberState.ACTIVE)
+    expect(seen).to.deep.equal({ 42, 42 })
+  end)
 end)

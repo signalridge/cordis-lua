@@ -174,4 +174,37 @@ describe("Reflect", function()
     expect(fiber2.state).to.equal(cordis.FiberState.DISPOSED)
     cordis.await(root.fiber:dispose())
   end)
+
+  it("releases obsolete dynamic mixinTargets keys on dispose and collection", function()
+    local root = U.root()
+    local sym = cordis.symbol("ephemeral-mixin")
+    local weak = setmetatable({ ref = sym }, { __mode = "v" })
+    root[sym] = { value = 1, other = 2 }
+
+    local dispose1 = root:mixin(sym, { "value" })
+    local dispose2 = root:mixin(sym, { "other" })
+    expect(root.value).to.equal(1)
+    expect(root.other).to.equal(2)
+
+    dispose1()
+    -- Second mixin is still active
+    expect(root.other).to.equal(2)
+    dispose2()
+    dispose1, dispose2 = nil, nil
+    root[sym] = nil
+    sym = nil
+
+    for _ = 1, 3 do
+      collectgarbage("collect")
+    end
+    expect(weak.ref).to.equal(nil)
+
+    -- Reference counting preserves mixinEpoch invalidation across overlapping string mixins
+    local s1 = root:mixin("sharedMix", { "v" })
+    local s2 = root:mixin("sharedMix", { v = "vAlias" })
+    s1()
+    root:provide("sharedMix", { v = 42 })
+    expect(root.vAlias).to.equal(42)
+    s2()
+  end)
 end)
