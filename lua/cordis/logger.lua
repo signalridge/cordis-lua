@@ -114,7 +114,7 @@ end
 -- `JSON.stringify` (best effort)
 local function stringify(value, seen)
   local t = type(value)
-  if t == "nil" or value == symbols.null then
+  if t == "nil" or rawequal(value, symbols.null) then
     return "null"
   end
   if t == "string" then
@@ -200,7 +200,7 @@ local function jsString(value)
   if value == nil then
     return "undefined"
   end
-  if value == symbols.null then
+  if rawequal(value, symbols.null) then
     return "null"
   end
   if type(value) == "number" then
@@ -310,7 +310,7 @@ function Logger.format(exporter, message)
   local oFormatter = (exporter.formatters and exporter.formatters.o) or defaultFormatters.o
   for j = i, n do
     local arg = args[j]
-    if type(arg) == "table" and arg ~= symbols.null then
+    if type(arg) == "table" and not rawequal(arg, symbols.null) then
       local ok, formatted = pcall(oFormatter, arg, exporter, message)
       if ok then
         arg = formatted

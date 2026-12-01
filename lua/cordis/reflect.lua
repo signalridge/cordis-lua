@@ -362,7 +362,13 @@ M.handler = {
         local res = getter(ctx, receiver)
         -- cache bound mixin methods on non-service root/plain-chain targets (e.g. events,
         -- reflect, registry, fiber) when there is no overriding receiver
-        if receiver == nil and type(res) == "function" and resolveEpoch.n == epoch and not tReflect.props[meta.key] then
+        if
+          receiver == nil
+          and type(res) == "function"
+          and resolveEpoch.n == epoch
+          and not tReflect.props[meta.key]
+          and protoState[ctx] ~= nil
+        then
           local rawSvc = ctx[meta.key]
           local ss = protoState[rawSvc]
           while ss and ss.handler do
@@ -694,9 +700,11 @@ rootHandler = {
         -- there is no overriding receiver and no string own key on `ctx` shadows `srcKey`.
         if receiver == nil and not tReflect.props[srcKey] then
           local cs = protoState[ctx]
-          local noShadowKey = cs == nil
-            or rawequal(cs.target, target)
-            or (cs.strEpoch == proto._strSkipEpoch() and cs.k1 ~= srcKey and cs.strOwnOnly ~= srcKey)
+          local noShadowKey = cs ~= nil
+            and (
+              rawequal(cs.target, target)
+              or (cs.strEpoch == proto._strSkipEpoch() and cs.k1 ~= srcKey and cs.strOwnOnly ~= srcKey)
+            )
           if noShadowKey then
             local rawSvc = tkv[srcKey]
             if type(rawSvc) == "table" then
@@ -757,7 +765,13 @@ rootHandler = {
           end
         end
         local res = getter(ctx, receiver)
-        if receiver == nil and type(res) == "function" and resolveEpoch.n == epoch and not tReflect.props[srcKey] then
+        if
+          receiver == nil
+          and type(res) == "function"
+          and resolveEpoch.n == epoch
+          and not tReflect.props[srcKey]
+          and protoState[ctx] ~= nil
+        then
           local rawSvc = ctx[srcKey]
           local ss = protoState[rawSvc]
           while ss and ss.handler do
@@ -1153,7 +1167,7 @@ function ReflectService:mixin(source, mixins)
           end
           local mixin = receiver and trace.withProps(receiver, service) or service
           local value = get(service, propKey, mixin)
-          if not proto.callable(value) or getmetatable(value) == Symbol then
+          if not proto.callable(value) or rawequal(getmetatable(value), Symbol) then
             return value
           end
           -- bound method: the receiver passed by the caller is replaced; reuse per

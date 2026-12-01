@@ -71,7 +71,7 @@ end
 -- order, so its names are sorted
 local function isolateEntries(isolate)
   local result = {}
-  if isolate == nil or isolate == cordis.null then
+  if isolate == nil or rawequal(isolate, cordis.null) then
     return result
   end
   if proto.is(isolate) then
@@ -99,7 +99,7 @@ local function snapshotIsolate(isolateOption)
   if isolateOption == nil then
     return nil, true
   end
-  if isolateOption == cordis.null then
+  if rawequal(isolateOption, cordis.null) then
     return nil, false
   end
   return isolateEntries(isolateOption), false

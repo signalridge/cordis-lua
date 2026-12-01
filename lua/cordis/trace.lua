@@ -502,12 +502,12 @@ local TRACEABLE_HANDLER = {
         if innerTracker == nil then
           innerTracker = classLookup(mt, TRACKER, innerValue)
         end
-      elseif mt ~= Symbol and innerValue ~= NULL then
+      elseif not rawequal(mt, Symbol) and not rawequal(innerValue, NULL) then
         innerTracker = get(innerValue, TRACKER, innerValue)
       end
       if innerTracker then
         return M.createTraceable(tc.useSite, innerValue, innerTracker)
-      elseif not tracker.noShadow and proto.callable(innerValue) and mt ~= Symbol then
+      elseif not tracker.noShadow and proto.callable(innerValue) and not rawequal(mt, Symbol) then
         if isData and type(receiver) == "table" then
           return tcShadowMethod(tc, target, receiver, prop, innerValue)
         end

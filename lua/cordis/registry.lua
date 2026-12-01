@@ -46,7 +46,7 @@ end
 ---in declaration order (a plain-table dict is ordered by key).
 function Inject.resolve(inject, result)
   result = result or proto.create(nil)
-  if not inject or inject == symbols.null then
+  if symbols.isNullable(inject) then
     return result
   end
   if isSequence(inject) then

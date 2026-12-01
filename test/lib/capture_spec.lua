@@ -459,7 +459,7 @@ describe("host.capture, cancellable apply", function()
 
   -- #14: async component bodies preserve cancellation ownership
   it("cancels cordis.async, Service.init async, and asyncIter component bodies on dispose", function()
-    withContexts({}, function(sched, root)
+    both(function(sched, root)
       -- 1. cordis.async function component
       local gate1 = sched.host.latch()
       local log1 = {}

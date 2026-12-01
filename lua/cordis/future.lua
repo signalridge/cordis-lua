@@ -448,7 +448,7 @@ local function startTask(host, scope, callFn, fn, ...)
         removeWaitDep(f, taskCo)
       end,
     }, CLOSE_MT)
-    local ok, result = pcall(callFn, fn, table.unpack(args, 1, args.n))
+    local ok, result = pcall(callFn, host, fn, table.unpack(args, 1, args.n))
     removeWaitDep(f, taskCo)
     done = true
     if ok then
@@ -475,12 +475,6 @@ local function startTask(host, scope, callFn, fn, ...)
   return f
 end
 
-local function callWithHost(host)
-  return function(fn, ...)
-    return M.call(host, fn, ...)
-  end
-end
-
 ---Start a user callback as its own task in `scope` and return a Future of its
 ---result (with `scope` nil: call it inline, as `M.call`). When the
 ---scope's `spawn` returns a handle with `cancel`, a second value is returned, a
@@ -490,7 +484,7 @@ function M.start(host, scope, fn, ...)
   if scope == nil then
     return M.call(host, fn, ...)
   end
-  return startTask(host, scope, callWithHost(host), fn, ...)
+  return startTask(host, scope, M.call, fn, ...)
 end
 
 -- functions the library itself hands to its effects (bookkeeping disposers):
@@ -1028,7 +1022,7 @@ local function findHost(args)
   end
 end
 
-local function invokePlain(fn, ...)
+local function invokePlain(_, fn, ...)
   return fn(...)
 end
 

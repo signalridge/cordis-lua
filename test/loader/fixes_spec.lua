@@ -355,6 +355,28 @@ describe("loader release fixes", function()
     expect(loader.store[g3].subgroup ~= oldGroup3).to.equal(true)
     expect(oldGroup3:create({ id = "orphan8", name = "plug" })).to.reject("disposed group")
     expect(loader.store.orphan8).to.equal(nil)
+
+    -- 4. Rebuilding @cordisjs/group created without `group = true` still accepts entry transfers
+    local root4, loader4 = T.setup()
+    loader4:mock("plug", function() end)
+    loader4:mock("settings", function(ctx)
+      ctx:provide("settings", { ok = true })
+    end)
+    loader4
+      :read({
+        { id = "settings", name = "settings" },
+        { id = "ga", name = "@cordisjs/group", config = { { id = "gx", name = "plug" } } },
+        { id = "gb", name = "@cordisjs/group", config = {} },
+      })
+      :await()
+    loader4:update("gb", { inject = { "settings", "missingGroupDep" } }):await()
+    loader4:update("gx", {}, "gb"):await()
+    expect(loader4.store.gx.parent).to.equal(loader4.store.gb.subgroup)
+    -- Renaming such a group to a plain component still rejects subsequent entry moves
+    loader4:update("gb", { name = "plain" }):await()
+    loader4:await():await()
+    expect(loader4:update("gx", {}, "gb")).to.reject("not a group")
+    cordis.await(root4:close())
   end)
 end)
 
