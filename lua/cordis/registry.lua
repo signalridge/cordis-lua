@@ -254,7 +254,7 @@ function RegistryService:replace(oldComponent, newComponent)
   if #fibers == 0 then
     -- `next` is an implementation of its own again
     self._aliases[key] = nil
-    if oldKey ~= key then
+    if not rawequal(oldKey, key) then
       self._internal:delete(oldKey)
       self._aliases[oldKey] = newComponent
     end
@@ -298,7 +298,7 @@ function RegistryService:replace(oldComponent, newComponent)
 
   -- `next` is an implementation of its own again
   self._aliases[key] = nil
-  if oldKey ~= key then
+  if not rawequal(oldKey, key) then
     self._internal:delete(oldKey)
     self._aliases[oldKey] = newComponent
   end
@@ -339,7 +339,7 @@ function RegistryService:replace(oldComponent, newComponent)
   end
   if errs then
     if #errs == 1 then
-      if errs[1] == symbols.null then
+      if rawequal(errs[1], symbols.null) then
         error(nil, 0)
       end
       error(errs[1], 0)

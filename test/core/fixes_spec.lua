@@ -1477,6 +1477,24 @@ describe("P2 correctness fixes", function()
       apply = function() end,
     }))
     expect(falseInjectFiber.state).to.equal(FiberState.ACTIVE)
+
+    -- Registry:replace() with callable tables carrying __eq and throwing error tables with __eq
+    local c1 = setmetatable({}, getmetatable(throwingEq))
+    local c2 = setmetatable({}, getmetatable(throwingEq))
+    local rFiber = cordis.await(root:use(c1))
+    local offReplace = root:on("internal/replace", function(fiber)
+      if rawequal(fiber, rFiber) then
+        error(throwingEq, 0)
+      end
+    end)
+    local okReplace, errReplace = pcall(function()
+      root.registry:replace(c1, c2)
+    end)
+    offReplace()
+    expect(okReplace).to.equal(false)
+    expect(rawequal(errReplace, throwingEq)).to.equal(true)
+    cordis.await(rFiber:await())
+    expect(root.registry:has(c2)).to.equal(true)
   end)
 
   -- #22: roll back empty runtime after failed fiber registration
