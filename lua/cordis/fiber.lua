@@ -124,6 +124,7 @@ function Fiber:constructor(parent, config, inject, runtime, options)
   self._hooks = {}
   self._disposables = DisposableList.new()
   self._revision = 0
+  self._replaceSeq = 0
   self._store = proto.create(nil)
   local this = self
 
@@ -802,6 +803,8 @@ function Fiber:_replace(runtime, inject)
   if self.uid == nil then
     return
   end
+  local seq = self._replaceSeq + 1
+  self._replaceSeq = seq
   if runtime ~= self.runtime then
     self._remove()
     self._remove = runtime.fibers:push(self)
@@ -812,7 +815,7 @@ function Fiber:_replace(runtime, inject)
   -- `locate` reads runtime and inject
   resolveEpoch.bump()
   local okReplace, errReplace = pcall(self.context.emit, self.context, "internal/replace", self)
-  if self.uid == nil or self.runtime ~= runtime then
+  if self.uid == nil or self.runtime ~= runtime or self._replaceSeq ~= seq then
     if not okReplace then
       error(errReplace, 0)
     end
@@ -821,6 +824,12 @@ function Fiber:_replace(runtime, inject)
   self._store = proto.create(nil)
   for _, name in ipairs(proto.ownKeys(self.inject)) do
     self:_checkImpl(name)
+  end
+  if self.uid == nil or self.runtime ~= runtime or self._replaceSeq ~= seq then
+    if not okReplace then
+      error(errReplace, 0)
+    end
+    return
   end
   self._error = nil
   self._revision = self._revision + 1

@@ -576,6 +576,95 @@ describe("P1 lifecycle fixes: #9, #10, #11", function()
     expect(thirdC.calls).to.have.length(2)
   end)
 
+  it("re-resolves membership when newComponent.inject getter re-entrantly registers oldComponent", function()
+    local root = U.root()
+    local old = spy.fn()
+    local f1 = cordis.await(root:use(old, "a"))
+    local f2
+    local reentered = false
+    local nextC = setmetatable({
+      apply = spy.fn(),
+    }, {
+      __index = function(_, k)
+        if k == "inject" then
+          if not reentered then
+            reentered = true
+            f2 = root:use(old, "b")
+          end
+          return {}
+        end
+      end,
+    })
+
+    root.registry:replace(old, nextC)
+    cordis.await(f1:await())
+    cordis.await(f2:await())
+
+    local nextRt = root.registry:get(nextC)
+    expect(nextRt).to.be.ok()
+    expect(root.registry.size).to.equal(1)
+    expect(root.registry:get(old)).to.equal(nextRt)
+    expect(nextRt.fibers:length()).to.equal(2)
+    expect(f1.runtime).to.equal(nextRt)
+    expect(f2.runtime).to.equal(nextRt)
+    expect(nextC.apply.calls).to.have.length(2)
+
+    cordis.await(f1:dispose())
+    expect(root.registry.size).to.equal(1)
+    expect(root.registry:has(nextC)).to.equal(true)
+    cordis.await(f2:dispose())
+    expect(root.registry.size).to.equal(0)
+  end)
+
+  it("guards re-entrant same-runtime replacement using shared apply callback", function()
+    local root = U.root()
+    root:provide("b", { ok = true })
+    local old = function() end
+    local sharedApply = spy.fn()
+    local compA = { inject = { "a" }, apply = sharedApply }
+    local compB = { inject = { "b" }, apply = sharedApply }
+
+    local f1 = cordis.await(root:use(old, "1"))
+    local f2 = cordis.await(root:use(old, "2"))
+
+    local reentered = false
+    local off = root:on("internal/replace", function(fiber)
+      if not reentered and fiber == f1 then
+        reentered = true
+        root.registry:replace(compA, compB)
+      end
+    end)
+
+    root.registry:replace(old, compA)
+    off()
+    cordis.await(f1:await())
+    cordis.await(f2:await())
+
+    expect(cordis.proto.ownKeys(f1.inject)).to.deep.equal({ "b" })
+    expect(cordis.proto.ownKeys(f2.inject)).to.deep.equal({ "b" })
+    expect(f1.state).to.equal(FiberState.ACTIVE)
+    expect(f2.state).to.equal(FiberState.ACTIVE)
+    expect(sharedApply.calls).to.have.length(2)
+  end)
+
+  it("propagates a single false error from internal/replace directly without wrapping in AggregateError", function()
+    local root = U.root()
+    local old = function() end
+    local nextC = function() end
+    cordis.await(root:use(old))
+
+    local off = root:on("internal/replace", function()
+      error(false, 0)
+    end)
+
+    local ok, err = pcall(function()
+      root.registry:replace(old, nextC)
+    end)
+    off()
+    expect(ok).to.equal(false)
+    expect(err).to.equal(false)
+  end)
+
   -- #10: cancelled initialization Future on a live fiber must fail the fiber, not activate it
   it("fails a live fiber whose initialization rejects with future.CANCELLED", function()
     local root = U.root()

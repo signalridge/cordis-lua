@@ -413,8 +413,12 @@ function Entry:_trackDisposal(task)
     return
   end
   self._disposals:add(task)
+  local EntryTree = treeModule.EntryTree
+  local loader = self.loader
+  local key = EntryTree._beginSettle(loader)
   local function release()
     self._disposals:delete(task)
+    EntryTree._endSettle(loader, key)
   end
   task:_next(release, release)
 end
@@ -545,10 +549,6 @@ function Entry:_reportImport(err)
   self.ctx.logger:error(err)
 end
 
--- per loader (keyed by its store, the same table whichever proxy reads
--- it), the entries whose init settled and whose fibers are still settling
-local settling = setmetatable({}, { __mode = "k" })
-
 -- `async init(disposeTask)`
 function Entry:init(disposeTask)
   local host = self.ctx.host
@@ -563,14 +563,14 @@ function Entry:init(disposeTask)
       self._initTask = nil
     end
   end
+  local EntryTree = treeModule.EntryTree
   return task:next(function()
     release()
     -- failures are already reported by the fiber; we only need it to settle
     -- upstream walks every entry (`loader.getTasks()`) after each one
     -- settles; here only the last of the entries settling at once walks them
     local loader = self.loader
-    local key = loader.store
-    settling[key] = (settling[key] or 0) + 1
+    local key = EntryTree._beginSettle(loader)
     utils.spawn(host, function()
       pcall(function()
         cordis.tick(host)
@@ -581,15 +581,14 @@ function Entry:init(disposeTask)
           self.innerFiber:await():await()
         end
       end)
-      local left = settling[key] - 1
-      settling[key] = left > 0 and left or nil
-      if left > 0 or #loader:getTasks() > 0 then
-        return
-      end
-      self.ctx.reflect:notify({ "loader" })
+      EntryTree._endSettle(loader, key)
     end)
   end, function(err)
     release()
+    local loader = self.loader
+    if loader and not EntryTree._isSettling(loader) and loader.ctx.fiber.uid ~= nil and #loader:getTasks() == 0 then
+      loader.ctx.reflect:notify({ "loader" })
+    end
     error(err, 0)
   end)
 end
@@ -752,6 +751,8 @@ function Entry:_onDispose(fiber)
   self.parent.tree:commit({ id = self.options.id, group = self.parent, options = self.options, legacy = legacy })
   if self.outerFiber then
     self:dispose()
+  else
+    self:_trackDisposal(fiber:await():_next(function() end, function() end))
   end
 end
 

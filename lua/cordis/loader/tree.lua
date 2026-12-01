@@ -73,6 +73,46 @@ M.EntryTree = EntryTree
 
 EntryTree.sep = ":"
 
+-- per loader (keyed by its store, the same table whichever proxy reads
+-- it), the entries and tracked disposals still settling
+local settling = setmetatable({}, { __mode = "k" })
+
+local function getLoader(tree)
+  if not tree then
+    return nil
+  end
+  local entry = Entry and tree.ctx[Entry.key]
+  if entry then
+    return entry.loader
+  end
+  return tree.ctx.reflect:get("loader", false)
+end
+
+function EntryTree._beginSettle(loader)
+  if not loader then
+    return nil
+  end
+  local key = loader.store
+  settling[key] = (settling[key] or 0) + 1
+  return key
+end
+
+function EntryTree._endSettle(loader, key)
+  if not loader or not key or not settling[key] then
+    return
+  end
+  local left = settling[key] - 1
+  settling[key] = left > 0 and left or nil
+  if left > 0 or loader.ctx.fiber.uid == nil or #loader:getTasks() > 0 then
+    return
+  end
+  loader.ctx.reflect:notify({ "loader" })
+end
+
+function EntryTree._isSettling(loader)
+  return loader ~= nil and settling[loader.store] ~= nil
+end
+
 function EntryTree:constructor(ctx)
   self.ctx = ctx
   self.store = proto.create(nil)
@@ -92,26 +132,38 @@ function EntryTree:_trackDisposal(task)
     return
   end
   self._disposals:add(task)
+  local loader = getLoader(self)
+  local key = EntryTree._beginSettle(loader)
   local function release()
     self._disposals:delete(task)
+    EntryTree._endSettle(loader, key)
   end
   task:_next(release, release)
 end
 
 function EntryTree:_trackRemovedEntry(entry)
   local disposeTask = entry:dispose()
+  local initTask = entry._initTask
   self:_trackDisposal(disposeTask)
-  self:_trackDisposal(entry._initTask)
+  self:_trackDisposal(initTask)
   if entry.subtree then
     local subtree = entry.subtree
-    local function sweepSubtree()
-      for _, task in ipairs(subtree:getTasks()) do
-        self:_trackDisposal(task)
-      end
-    end
-    sweepSubtree()
-    if disposeTask and (not Future.is(disposeTask) or disposeTask:state() == "pending") then
-      disposeTask:_next(sweepSubtree, sweepSubtree)
+    local hasPendingDispose = disposeTask ~= nil and (not Future.is(disposeTask) or disposeTask:state() == "pending")
+    local hasPendingInit = initTask ~= nil and (not Future.is(initTask) or initTask:state() == "pending")
+    if not hasPendingDispose and not hasPendingInit then
+      self:_trackDisposal(subtree:await())
+    else
+      local host = self.ctx.host
+      local barrier = utils.spawn(host, function()
+        if hasPendingDispose then
+          Future.allSettled(host, { disposeTask }):await()
+        end
+        if hasPendingInit then
+          Future.allSettled(host, { initTask }):await()
+        end
+        subtree:await():await()
+      end)
+      self:_trackDisposal(barrier)
     end
   end
 end

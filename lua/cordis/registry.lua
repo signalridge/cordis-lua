@@ -262,7 +262,39 @@ function RegistryService:replace(oldComponent, newComponent)
   end
 
   local inject = Inject.resolve(proto.get(newComponent, "inject", newComponent))
-  local target = self._internal:get(key) or self:_create(key, newComponent)
+  -- Re-resolve after user-code `inject` getter in case it mutated the registry.
+  oldKey = self:_forward(oldComponent)
+  if not oldKey then
+    error(invalid(oldComponent), 2)
+  end
+  key = self:resolve(newComponent)
+  if not key then
+    error(invalid(newComponent), 2)
+  end
+  runtime = self._internal:get(oldKey)
+  fibers = runtime and runtime.fibers:values() or {}
+  local target = self._internal:get(key)
+
+  local targetName, targetConfig
+  if #fibers > 0 and not target then
+    targetName = proto.get(newComponent, "name", newComponent)
+    if targetName == "apply" or type(targetName) ~= "string" then
+      targetName = nil
+    end
+    targetConfig = proto.get(newComponent, "Config", newComponent)
+    -- Re-resolve after user-code `name` / `Config` getters before mutating registry state.
+    oldKey = self:_forward(oldComponent)
+    if not oldKey then
+      error(invalid(oldComponent), 2)
+    end
+    key = self:resolve(newComponent)
+    if not key then
+      error(invalid(newComponent), 2)
+    end
+    runtime = self._internal:get(oldKey)
+    fibers = runtime and runtime.fibers:values() or {}
+    target = self._internal:get(key)
+  end
 
   -- `next` is an implementation of its own again
   self._aliases[key] = nil
@@ -271,18 +303,33 @@ function RegistryService:replace(oldComponent, newComponent)
     self._aliases[oldKey] = newComponent
   end
 
-  for _, fiber in ipairs(fibers) do
+  if #fibers == 0 then
+    return fibers
+  end
+  if not target then
+    target = {
+      name = targetName,
+      callback = key,
+      fibers = DisposableList.new(),
+      Config = targetConfig,
+    }
+    self._internal:set(key, target)
+  end
+
+  local expectedSeq = {}
+  for i, fiber in ipairs(fibers) do
     if fiber.uid ~= nil and fiber.runtime ~= target then
       fiber._remove()
       fiber._remove = target.fibers:push(fiber)
       fiber.runtime = target
       injectIndex.set(fiber, fiber.inject)
     end
+    expectedSeq[i] = fiber._replaceSeq
   end
 
   local errs
-  for _, fiber in ipairs(fibers) do
-    if fiber.uid ~= nil and fiber.runtime == target then
+  for i, fiber in ipairs(fibers) do
+    if fiber.uid ~= nil and fiber.runtime == target and fiber._replaceSeq == expectedSeq[i] then
       local ok, err = pcall(fiber._replace, fiber, target, inject)
       if not ok then
         errs = errs or {}
@@ -291,7 +338,14 @@ function RegistryService:replace(oldComponent, newComponent)
     end
   end
   if errs then
-    error(#errs == 1 and errs[1] or errors.AggregateError.new(errs, "one or more observers failed"), 0)
+    if #errs == 1 then
+      if errs[1] == symbols.null then
+        error(nil, 0)
+      end
+      error(errs[1], 0)
+    else
+      error(errors.AggregateError.new(errs, "one or more observers failed"), 0)
+    end
   end
   return fibers
 end

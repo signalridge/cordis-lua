@@ -655,4 +655,121 @@ describe("loader P1 lifecycle fixes: #8, #12", function()
     expect(importDone2).to.equal(true)
     expect(settled).to.equal(true)
   end)
+
+  it("wakes an await=true loader consumer once a removed entry's async disposal settles", function()
+    local _, loader = T.setup()
+    local gate1, open1 = cordis.Future.withResolvers(loader.ctx.host)
+    local gate2, open2 = cordis.Future.withResolvers(loader.ctx.host)
+    local gate3, open3 = cordis.Future.withResolvers(loader.ctx.host)
+    loader:mock("slow1", function()
+      return function()
+        gate1:await()
+      end
+    end)
+    loader:mock("slow2", function()
+      return function()
+        gate2:await()
+      end
+    end)
+    loader:mock("selfasync", function(ctx)
+      ctx.fiber:dispose()
+      return function()
+        gate3:await()
+      end
+    end)
+    local consumerApplies = 0
+    loader:mock("consumer", function()
+      consumerApplies = consumerApplies + 1
+    end)
+
+    loader:create({ id = "s1", name = "slow1" }):await()
+    loader:await():await()
+
+    -- Remove s1 while consumer waits on loader { await = true }
+    loader:remove("s1")
+    loader:create({ id = "c1", name = "consumer", inject = { loader = { await = true } } }):await()
+    T.sleep()
+    expect(consumerApplies).to.equal(0)
+    expect(loader.store.c1.outerFiber.state).to.equal(FiberState.PENDING)
+
+    open1()
+    T.sleep()
+    expect(consumerApplies).to.equal(1)
+    expect(loader:expectFiber("c1").state).to.equal(FiberState.ACTIVE)
+
+    -- Also verify disabled entry and self-disposing entry without outerFiber wake a waiting consumer
+    loader:create({ id = "s2", name = "slow2" }):await()
+    loader:await():await()
+    loader:update("s2", { disabled = true }):await()
+    loader:create({ id = "c2", name = "consumer", inject = { loader = { await = true } } }):await()
+    T.sleep()
+    expect(consumerApplies).to.equal(1)
+    open2()
+    T.sleep()
+    expect(consumerApplies).to.equal(2)
+    expect(loader:expectFiber("c2").state).to.equal(FiberState.ACTIVE)
+
+    loader:create({ id = "s3", name = "selfasync" }):await()
+    T.sleep()
+    loader:create({ id = "c3", name = "consumer", inject = { loader = { await = true } } }):await()
+    T.sleep()
+    expect(consumerApplies).to.equal(2)
+    open3()
+    T.sleep()
+    expect(consumerApplies).to.equal(3)
+    expect(loader:expectFiber("c3").state).to.equal(FiberState.ACTIVE)
+  end)
+
+  it("drains multi-phase self-dispose inertia inside a removed subtree before tree:await() resolves", function()
+    local L2 = require("cordis.loader")
+    local _, loader = T.setup()
+    local gateA, openA = cordis.Future.withResolvers(loader.ctx.host)
+    local gateB, openB = cordis.Future.withResolvers(loader.ctx.host)
+    local cleaned = false
+
+    local Tree = cordis.class("MultiPhaseSubTree", L2.EntryTree)
+    Tree.inject = { "loader" }
+    function Tree:commit() end
+    function Tree:import(name)
+      if name == "child" then
+        return cordis.Future.resolve(self.ctx.host, function(ctx)
+          ctx.fiber:dispose()
+          return cordis.async(function()
+            gateA:await()
+            return function()
+              gateB:await()
+              cleaned = true
+            end
+          end)()
+        end)
+      end
+      return cordis.Future.resolve(self.ctx.host, function() end)
+    end
+    loader.modules.tree = Tree
+
+    loader:read({ { id = "t", name = "tree" } }):await()
+    local subtree = loader.store.t.subtree
+    subtree:create({ id = "sub", name = "child" }):await()
+    T.sleep()
+
+    loader:remove("t")
+    local settled = false
+    local waiting = loader:await():next(function()
+      settled = true
+    end)
+    T.sleep()
+    expect(settled).to.equal(false)
+    expect(cleaned).to.equal(false)
+
+    -- Future A resolves (child transitions from LOADING/_reload to UNLOADING/_unload on Future B)
+    openA()
+    T.sleep()
+    expect(cleaned).to.equal(false)
+    expect(settled).to.equal(false)
+
+    openB()
+    waiting:await()
+    expect(cleaned).to.equal(true)
+    expect(settled).to.equal(true)
+  end)
 end)
