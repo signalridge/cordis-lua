@@ -78,7 +78,7 @@ M.Fiber = Fiber
 -- disposer and that scope), so one function collected from two contexts keeps
 -- both. Library disposers (effect wrappers, internal closures) are kept as is.
 local function remember(host, scope, d)
-  if scope == nil or getmetatable(d) == M.Disposer or future.isInternal(d) then
+  if scope == nil or rawequal(getmetatable(d), M.Disposer) or future.isInternal(d) then
     return d
   end
   return future.internal(function()
@@ -523,7 +523,7 @@ function Fiber:effect(execute, lbl)
       disposables[#disposables + 1] = remember(host, scope, d)
       this._disposables:delete(d)
       local m
-      if getmetatable(d) == Disposer then
+      if rawequal(getmetatable(d), Disposer) then
         m = rawget(d, S.effect)
       elseif type(d) == "table" then
         m = proto.get(d, S.effect, d)
@@ -673,7 +673,7 @@ function Fiber:getEffects()
     while node do
       local d = node.v
       local m
-      if getmetatable(d) == Disposer then
+      if rawequal(getmetatable(d), Disposer) then
         m = rawget(d, S.effect)
       elseif type(d) == "table" then
         m = proto.get(d, S.effect, d)
@@ -689,7 +689,7 @@ function Fiber:getEffects()
   while node do
     local d = node.v
     local m
-    if getmetatable(d) == Disposer then
+    if rawequal(getmetatable(d), Disposer) then
       m = rawget(d, S.effect)
     elseif type(d) == "table" then
       m = proto.get(d, S.effect, d)
@@ -1162,21 +1162,45 @@ function Fiber:restart()
   return fiber:await():_next(function() end)
 end
 
+local CLOSE_MT = {
+  __close = function(guard)
+    guard[1]()
+  end,
+}
+
 local function makeUpdateGate(task)
   return { done = false, task = task }
 end
 
-local function ensureUpdateFuture(gate, host, cycleErr)
+local releaseUpdateGate
+
+local function ensureUpdateFuture(fiber, gate, host, cycleErr)
   if not gate.future then
-    gate.future, gate.resolve = Future.withResolvers(host)
+    local f, resolve = Future.withResolvers(host)
+    gate.future = f
+    gate.resolve = resolve
+    future.watchCycle(f, function()
+      releaseUpdateGate(fiber, gate)
+    end)
+    f._drainOnAwait = function(waiterCo)
+      if gate.syncCo and rawequal(waiterCo or coroutine.running(), gate.syncCo) then
+        f._drainOnAwait = nil
+        releaseUpdateGate(fiber, gate)
+        return true
+      end
+      return false
+    end
     if gate.task then
-      future.addWaitDep(gate.future, gate.task, cycleErr)
+      future.addWaitDep(f, gate.task, cycleErr)
+    end
+    if gate.syncCo then
+      future.addWaitDep(f, gate.syncCo, cycleErr)
     end
   end
   return gate.future
 end
 
-local function releaseUpdateGate(fiber, gate)
+releaseUpdateGate = function(fiber, gate)
   if gate.done then
     return
   end
@@ -1184,15 +1208,25 @@ local function releaseUpdateGate(fiber, gate)
   if rawequal(fiber._updateTail, gate) then
     fiber._updateTail = nil
   end
-  if gate.onRelease then
-    gate.onRelease()
+  local f = gate.future
+  if f then
+    future.unwatchCycle(f)
+    f._drainOnAwait = nil
+    if gate.syncCo then
+      future.removeWaitDep(f, gate.syncCo)
+    end
+    if gate.task then
+      future.removeWaitDep(f, gate.task)
+    end
   end
+  gate.syncCo = nil
+  gate.task = nil
   if gate.resolve then
     gate.resolve(nil)
   end
 end
 
-local function runUpdate(fiber, host, config, noSave)
+local function runUpdate(fiber, host, config, noSave, queuedGate)
   fiber:assertActive()
   local myGen = (fiber._updateGen or 0) + 1
   fiber._updateGen = myGen
@@ -1202,20 +1236,50 @@ local function runUpdate(fiber, host, config, noSave)
     resolved = fiber:_resolve(config)
   end
   if fiber._updateGen ~= myGen then
-    return fiber:await():_next(function() end), nil
+    if queuedGate then
+      releaseUpdateGate(fiber, queuedGate)
+    end
+    return fiber:await():_next(function() end)
   end
+  local gate = queuedGate
+  if not gate or gate.done then
+    gate = makeUpdateGate(nil)
+    fiber._updateTail = gate
+  end
+  local co = coroutine.running()
+  local prevTask = gate.task
+  gate.task = nil
+  gate.syncCo = co
+  if gate.future then
+    if prevTask then
+      future.removeWaitDep(gate.future, prevTask)
+    end
+    future.addWaitDep(
+      gate.future,
+      co,
+      gate.future._waitCycleErr or errors.Error.new("cannot await a re-entrant fiber update")
+    )
+  end
+  local syncDone = false
+  local _ <close> = setmetatable({
+    function()
+      if not syncDone then
+        releaseUpdateGate(fiber, gate)
+      end
+    end,
+  }, CLOSE_MT)
   if not noSave and fiber._options.commit then
     fiber._options.commit(fiber, config)
+  end
+  if fiber._updateGen ~= myGen then
+    return fiber:await():_next(function() end)
   end
   fiber.config = config
   fiber._error = nil
   local restarted = false
-  local asyncGate
   local function restart()
     restarted = true
-    if asyncGate then
-      releaseUpdateGate(fiber, asyncGate)
-    end
+    releaseUpdateGate(fiber, gate)
     if fiber._updateGen ~= myGen then
       return fiber:await():_next(function() end)
     end
@@ -1227,63 +1291,70 @@ local function runUpdate(fiber, host, config, noSave)
   else
     result = restart()
   end
+  gate.syncCo = nil
+  if gate.future then
+    future.removeWaitDep(gate.future, co)
+  end
   -- a listener may veto the restart, in which case there is nothing to await
   if result == nil then
-    return nil, nil
+    return nil
   end
   local task = Future.resolve(host, result)
   -- the failure is already reported by the fiber, so mark it handled here
   task:_catch(function() end)
-  if not restarted and task._state == 0 and fiber._updateGen == myGen then
-    asyncGate = makeUpdateGate(task)
-    local function release()
-      releaseUpdateGate(fiber, asyncGate)
+  if
+    not restarted
+    and task._state == 0
+    and not gate.done
+    and fiber._updateGen == myGen
+    and not (gate.future and future.dependsOn(task, gate.future))
+  then
+    gate.task = task
+    if gate.future then
+      future.addWaitDep(
+        gate.future,
+        task,
+        gate.future._waitCycleErr or errors.Error.new("cannot await a re-entrant fiber update")
+      )
     end
+    local function release()
+      releaseUpdateGate(fiber, gate)
+    end
+    syncDone = true
     task:_next(release, release)
-    return task, asyncGate
   end
-  return task, nil
+  return task
 end
 
 function Fiber:update(config, noSave)
   local fiber = self.ctx.fiber
+  fiber:assertActive()
   local host = self.ctx.host
   local prev = fiber._updateTail
   if prev and not prev.done then
     local cycleErr = errors.Error.new("cannot await a re-entrant fiber update")
     local gate = makeUpdateGate(nil)
     fiber._updateTail = gate
-    local prevFut = ensureUpdateFuture(prev, host, cycleErr)
+    local prevFut = ensureUpdateFuture(fiber, prev, host, cycleErr)
     local out
-    out = prevFut:_next(function()
-      local ok, res, innerGate = pcall(runUpdate, fiber, host, config, noSave)
+    out = prevFut:next(function()
+      local ok, res = pcall(runUpdate, fiber, host, config, noSave, gate)
       if not ok then
         releaseUpdateGate(fiber, gate)
         error(res, 0)
       end
-      if innerGate and not innerGate.done then
-        gate.task = innerGate.task
-        if gate.future and innerGate.task then
-          future.removeWaitDep(gate.future, out)
-          future.addWaitDep(gate.future, innerGate.task, cycleErr)
-        end
-        innerGate.onRelease = function()
-          releaseUpdateGate(fiber, gate)
-        end
-      else
-        releaseUpdateGate(fiber, gate)
-      end
       return res
     end)
-    gate.task = out
+    if not gate.done and not gate.syncCo then
+      gate.task = out
+      if gate.future then
+        future.addWaitDep(gate.future, out, cycleErr)
+      end
+    end
     out:_catch(function() end)
     return out
   end
-  local res, gate = runUpdate(fiber, host, config, noSave)
-  if gate and not gate.done then
-    fiber._updateTail = gate
-  end
-  return res
+  return runUpdate(fiber, host, config, noSave, nil)
 end
 
 M.INACTIVE = INACTIVE

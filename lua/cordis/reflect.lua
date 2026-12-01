@@ -877,12 +877,12 @@ local function unwrapReflect(self)
   local s = protoState[self]
   if s and s.handler then
     local raw = s.target
-    if getmetatable(raw) == ReflectService then
+    if rawequal(getmetatable(raw), ReflectService) then
       local tc = s.context
       local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
       return raw, ctx
     end
-  elseif getmetatable(self) == ReflectService then
+  elseif rawequal(getmetatable(self), ReflectService) then
     return self, rawget(self, "ctx")
   end
   return self, self.ctx

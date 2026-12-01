@@ -552,6 +552,128 @@ describe("host.capture, cancellable apply", function()
       sched.host.sleep(0)
       expect(f4.state).to.equal(FiberState.DISPOSED)
       expect(log4).to.deep.equal({ "applying:1", "closed:1" })
+
+      -- 5. Non-cancellable capture host (scope.spawn returns nil) keeps upstream completion
+      local baseHost = sched.host
+      local noCancelHost = {
+        spawn = baseHost.spawn,
+        latch = baseHost.latch,
+        sleep = baseHost.sleep,
+        now = baseHost.now,
+        capture = function()
+          local s = baseHost.capture()
+          return {
+            run = s.run,
+            spawn = function(fn)
+              s.spawn(fn)
+              return nil
+            end,
+          }
+        end,
+      }
+      local ncRoot = cordis.Context.new({ host = noCancelHost })
+      local gateNc = noCancelHost.latch()
+      local ncFinished = false
+      local fNc = ncRoot:use(cordis.async(function()
+        gateNc:wait()
+        ncFinished = true
+      end))
+      noCancelHost.sleep(0)
+      local disposingNc = fNc:dispose()
+      gateNc:open()
+      cordis.await(disposingNc)
+      expect(ncFinished).to.equal(true)
+      expect(fNc.state).to.equal(FiberState.DISPOSED)
+
+      -- 6. Ordinary components and Service.init returning (pendingFuture, non-cancel) never treat 2nd value as cancel
+      local pComp, openComp = cordis.Future.withResolvers(sched.host)
+      local OrdinaryComp = function()
+        return pComp, 42
+      end
+      local fOrd = root:use(OrdinaryComp)
+      sched.host.sleep(0)
+      expect(fOrd.state).to.equal(FiberState.LOADING)
+      local dispOrd = fOrd:dispose()
+      openComp()
+      cordis.await(dispOrd)
+      expect(fOrd.state).to.equal(FiberState.DISPOSED)
+      expect(root.registry:has(OrdinaryComp)).to.equal(false)
+
+      local pSvc, openSvc = cordis.Future.withResolvers(sched.host)
+      local OrdSvc = cordis.class("OrdinaryInitSvc", cordis.Service)
+      function OrdSvc:constructor(ctx)
+        cordis.Service.constructor(self, ctx, "ordinit")
+      end
+      OrdSvc[cordis.Service.init] = function()
+        return pSvc, function()
+          error("must never be invoked as innerCancel")
+        end
+      end
+      local fOrdSvc = root:use(OrdSvc)
+      sched.host.sleep(0)
+      expect(fOrdSvc.state).to.equal(FiberState.LOADING)
+      local dispOrdSvc = fOrdSvc:dispose()
+      openSvc()
+      cordis.await(dispOrdSvc)
+      expect(fOrdSvc.state).to.equal(FiberState.DISPOSED)
+      expect(root.registry:has(OrdSvc)).to.equal(false)
+    end)
+  end)
+
+  -- #13: queued Fiber:update() preserves originating caller execution context
+  it("preserves caller execution context for queued Fiber:update() calls", function()
+    both(function(sched, root)
+      local gate1, open1 = cordis.Future.withResolvers(sched.host)
+      local started1, markStarted1 = cordis.Future.withResolvers(sched.host)
+      local contexts = {}
+      local fiber = cordis.await(root:use(function(ctx)
+        ctx:on(
+          "internal/update",
+          cordis.async(function(_, cfg)
+            if cfg.v == 1 then
+              markStarted1()
+              gate1:await()
+            end
+          end)
+        )
+      end, { v = 0 }, {
+        config = function(_, cfg, resolve)
+          if cfg.v ~= 0 then
+            contexts["config:" .. cfg.v] = sched.context()
+          end
+          return resolve(cfg)
+        end,
+        commit = function(_, cfg)
+          contexts["commit:" .. cfg.v] = sched.context()
+        end,
+      }))
+
+      local u1, u2
+      local done1 = sched.host.latch()
+      sched.spawnAs("caller1", function()
+        future.enter(sched.host)
+        u1 = fiber:update({ v = 1 })
+        done1:open()
+      end)
+      done1:wait()
+      started1:await()
+
+      local done2 = sched.host.latch()
+      sched.spawnAs("caller2", function()
+        future.enter(sched.host)
+        u2 = fiber:update({ v = 2 })
+        done2:open()
+      end)
+      done2:wait()
+
+      open1()
+      cordis.Future.all(sched.host, { u1, u2 }):await()
+      expect(contexts).to.deep.equal({
+        ["config:1"] = "caller1",
+        ["commit:1"] = "caller1",
+        ["config:2"] = "caller2",
+        ["commit:2"] = "caller2",
+      })
     end)
   end)
 

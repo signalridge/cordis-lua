@@ -347,8 +347,23 @@ describe("Fiber: concurrent updates", function()
     all({ wrap(updating), wrap(disposing) })
 
     expect(applied).to.deep.equal({ 1 })
+    local cancellable = false
+    if U.host().capture then
+      local scope = U.host().capture()
+      local probeLatch = cordis.Future.resolve(U.host(), nil)
+      local gate, openGate = withResolvers()
+      local handle = scope.spawn(function()
+        gate:await()
+      end)
+      cancellable = type(handle) == "table" and type(handle.cancel) == "function"
+      if cancellable then
+        handle.cancel()
+      end
+      openGate()
+      probeLatch:await()
+    end
     -- on hosts with cancellable capture, dispose cancels the suspended async apply before it returns `disposed`
-    expect(disposed.calls).to.have.length(U.host().capture and 0 or 1)
+    expect(disposed.calls).to.have.length(cancellable and 0 or 1)
     expect(fiber.state).to.equal(FiberState.DISPOSED)
     cordis.await(root.fiber:dispose())
   end)

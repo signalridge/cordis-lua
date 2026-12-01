@@ -46,7 +46,7 @@ end
 ---in declaration order (a plain-table dict is ordered by key).
 function Inject.resolve(inject, result)
   result = result or proto.create(nil)
-  if symbols.isNullable(inject) then
+  if not inject or rawequal(inject, symbols.null) then
     return result
   end
   if isSequence(inject) then
@@ -358,12 +358,12 @@ local function unwrapRegistry(self)
   local s = protoState[self]
   if s and s.handler then
     local raw = s.target
-    if getmetatable(raw) == RegistryService then
+    if rawequal(getmetatable(raw), RegistryService) then
       local tc = s.context
       local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
       return raw, ctx
     end
-  elseif getmetatable(self) == RegistryService then
+  elseif rawequal(getmetatable(self), RegistryService) then
     return self, rawget(self, "ctx")
   end
   return self, self.ctx

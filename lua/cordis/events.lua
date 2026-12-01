@@ -36,12 +36,12 @@ local function unwrapEvents(self)
   local s = protoState[self]
   if s and s.handler then
     local raw = s.target
-    if getmetatable(raw) == EventsService then
+    if rawequal(getmetatable(raw), EventsService) then
       local tc = s.context
       local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
       return raw, ctx
     end
-  elseif getmetatable(self) == EventsService then
+  elseif rawequal(getmetatable(self), EventsService) then
     return self, rawget(self, "ctx")
   end
   return self, self.ctx
@@ -179,7 +179,10 @@ function EventsService:resolve(mode, ...)
   local thisArg, hooks, name, rest = resolveInternal(self, mode, ...)
   local copy = {}
   for i = 1, #hooks do
-    copy[i] = hooks[i]
+    local hook = hooks[i]
+    if not hook.removed then
+      copy[#copy + 1] = hook
+    end
   end
   return thisArg, copy, name, rest
 end
@@ -608,7 +611,7 @@ function EventsService:on(name, listener, options)
   else
     lbl = "ctx.on(" .. tostring(name) .. ")"
   end
-  if raw == self or getmetatable(raw) == EventsService then
+  if rawequal(raw, self) or rawequal(getmetatable(raw), EventsService) then
     return registerInternal(raw, ctx, lbl, name, listener, options)
   end
   return self:register(lbl, name, listener, options)

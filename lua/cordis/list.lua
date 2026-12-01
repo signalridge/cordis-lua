@@ -23,7 +23,7 @@ function DisposableList.new()
 end
 
 function DisposableList.is(x)
-  return getmetatable(x) == DisposableList
+  return rawequal(getmetatable(x), DisposableList)
 end
 
 function DisposableList:length()
