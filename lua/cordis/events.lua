@@ -19,12 +19,13 @@ local FILTER = S.filter
 local protoGetWatched = proto._getWatched
 local protoState = proto._state
 local rawget = rawget
+local rawequal = rawequal
 
 proto._watchKey(FILTER, 4)
 
 -- `null` is `nil` or `cordis.null`
 local function isBailed(value)
-  return value ~= nil and value ~= false and value ~= NULL
+  return value ~= nil and value ~= false and not rawequal(value, NULL)
 end
 M.isBailed = isBailed
 
@@ -111,7 +112,7 @@ local function isThisArg(x)
   if t == "function" then
     return true
   end
-  return t == "table" and getmetatable(x) ~= Symbol and x ~= NULL
+  return t == "table" and not rawequal(getmetatable(x), Symbol) and not rawequal(x, NULL)
 end
 
 local function getSnapshot(self, name, bucket)
@@ -122,6 +123,18 @@ local function getSnapshot(self, name, bucket)
       hooks[i] = bucket[i]
     end
     self._snapshots[name] = hooks
+  end
+  return hooks
+end
+
+local function filterHooks(raw, name, bucket, filter, thisArg)
+  local snap = getSnapshot(raw, name, bucket)
+  local hooks = {}
+  for i = 1, #snap do
+    local hook = snap[i]
+    if not hook.removed and (hook.global or filter(thisArg, hook.ctx)) then
+      hooks[#hooks + 1] = hook
+    end
   end
   return hooks
 end
@@ -156,12 +169,7 @@ local function resolveInternal(self, mode, ...)
   if not filter then
     hooks = getSnapshot(self, name, bucket)
   else
-    hooks = {}
-    for _, hook in ipairs(bucket) do
-      if hook.global or filter(thisArg, hook.ctx) then
-        hooks[#hooks + 1] = hook
-      end
-    end
+    hooks = filterHooks(self, name, bucket, filter, thisArg)
   end
   return thisArg, hooks, name, rest
 end
@@ -320,13 +328,7 @@ local function emitWithThis(raw, ctx, thisArg, name, ...)
   if not filter then
     hooks = getSnapshot(raw, name, bucket)
   else
-    hooks = {}
-    for i = 1, #bucket do
-      local hook = bucket[i]
-      if hook.global or filter(thisArg, hook.ctx) then
-        hooks[#hooks + 1] = hook
-      end
-    end
+    hooks = filterHooks(raw, name, bucket, filter, thisArg)
   end
   local host = ctx.host
   for i = 1, #hooks do
@@ -431,13 +433,7 @@ local function bailWithThis(self, thisArg, name, ...)
   if not filter then
     hooks = getSnapshot(self, name, bucket)
   else
-    hooks = {}
-    for i = 1, #bucket do
-      local hook = bucket[i]
-      if hook.global or filter(thisArg, hook.ctx) then
-        hooks[#hooks + 1] = hook
-      end
-    end
+    hooks = filterHooks(self, name, bucket, filter, thisArg)
   end
   local host = self.ctx.host
   for i = 1, #hooks do

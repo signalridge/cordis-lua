@@ -363,7 +363,7 @@ M.handler = {
         -- cache bound mixin methods on non-service root/plain-chain targets (e.g. events,
         -- reflect, registry, fiber) when there is no overriding receiver
         if receiver == nil and type(res) == "function" and resolveEpoch.n == epoch and not tReflect.props[meta.key] then
-          local rawSvc = (tkv and tkv[meta.key]) or ctx[meta.key]
+          local rawSvc = ctx[meta.key]
           local ss = protoState[rawSvc]
           while ss and ss.handler do
             rawSvc = ss.target
@@ -695,7 +695,7 @@ rootHandler = {
         if receiver == nil and not tReflect.props[srcKey] then
           local cs = protoState[ctx]
           local noShadowKey = cs == nil
-            or cs.handler ~= nil
+            or rawequal(cs.target, target)
             or (cs.strEpoch == proto._strSkipEpoch() and cs.k1 ~= srcKey and cs.strOwnOnly ~= srcKey)
           if noShadowKey then
             local rawSvc = tkv[srcKey]
@@ -758,10 +758,7 @@ rootHandler = {
         end
         local res = getter(ctx, receiver)
         if receiver == nil and type(res) == "function" and resolveEpoch.n == epoch and not tReflect.props[srcKey] then
-          local rawSvc = tkv[srcKey]
-          if rawSvc == nil then
-            rawSvc = ctx[srcKey]
-          end
+          local rawSvc = ctx[srcKey]
           local ss = protoState[rawSvc]
           while ss and ss.handler do
             rawSvc = ss.target

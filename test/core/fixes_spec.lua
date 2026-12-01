@@ -759,3 +759,405 @@ describe("P1 lifecycle fixes: #9, #10, #11", function()
     expect(probeSecond.calls).to.have.length(0)
   end)
 end)
+
+describe("P2 correctness fixes", function()
+  -- #13: serialize concurrent Fiber:update() invocations
+  it("serializes concurrent async internal/update calls so stale config cannot overwrite newer config", function()
+    local root = U.root()
+    local host = U.host()
+    local gate1, open1 = cordis.Future.withResolvers(host)
+    local gate2, open2 = cordis.Future.withResolvers(host)
+    local started1, markStarted1 = cordis.Future.withResolvers(host)
+    local committed = {}
+    local applied = {}
+
+    local fiber = cordis.await(root:use(function(ctx, cfg)
+      applied[#applied + 1] = cfg.value
+      ctx:on(
+        "internal/update",
+        cordis.async(function(_, nextCfg)
+          if nextCfg.value == 1 then
+            markStarted1()
+            gate1:await()
+          elseif nextCfg.value == 2 then
+            gate2:await()
+          end
+          committed[#committed + 1] = nextCfg.value
+        end)
+      )
+    end, { value = 0 }))
+
+    local u1 = fiber:update({ value = 1 })
+    started1:await()
+    -- u2 arrives while u1's async internal/update is still pending
+    local u2 = fiber:update({ value = 2 })
+    -- u2 must wait for u1 instead of committing { value = 2 } while u1 is still running
+    expect(fiber.config.value).to.equal(1)
+    open2()
+    U.sleep(0)
+    expect(committed).to.deep.equal({})
+
+    open1()
+    cordis.Future.all(host, { u1, u2 }):await()
+    expect(committed).to.deep.equal({ 1, 2 })
+    expect(fiber.config.value).to.equal(2)
+  end)
+
+  it("serializes concurrent async internal/update calls that proceed to next() and handles rejections", function()
+    local root = U.root()
+    local host = U.host()
+    local gate1, open1 = cordis.Future.withResolvers(host)
+    local started1, markStarted1 = cordis.Future.withResolvers(host)
+    local applied = {}
+
+    local fiber = cordis.await(root:use(function(ctx, cfg)
+      applied[#applied + 1] = cfg.value
+      ctx:on(
+        "internal/update",
+        cordis.async(function(_, nextCfg, nextFn)
+          if nextCfg.value == 1 then
+            markStarted1()
+            gate1:await()
+            if nextCfg.fail then
+              error(cordis.Error.new("update 1 failed"))
+            end
+          end
+          return nextFn()
+        end)
+      )
+    end, { value = 0 }))
+
+    local u1 = fiber:update({ value = 1, fail = true })
+    started1:await()
+    local u2 = fiber:update({ value = 2 })
+    open1()
+    local settled = cordis.Future.allSettled(host, { u1, u2 }):await()
+    expect(settled[1].status).to.equal("rejected")
+    expect(settled[2].status).to.equal("fulfilled")
+    expect(fiber.config.value).to.equal(2)
+    expect(applied[#applied]).to.equal(2)
+  end)
+
+  it("generation-guards superseded Fiber:update() across yielding config resolution", function()
+    local root = U.root()
+    local host = U.host()
+    local gate1, open1 = cordis.Future.withResolvers(host)
+    local paused1, markPaused1 = cordis.Future.withResolvers(host)
+    local commits = {}
+    local applied = {}
+
+    local fiber = cordis.await(root:use(function(_, cfg)
+      applied[#applied + 1] = cfg.value
+    end, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 1 then
+          markPaused1()
+          gate1:await()
+        end
+        return resolve(cfg)
+      end,
+      commit = function(_, cfg)
+        commits[#commits + 1] = cfg.value
+      end,
+    }))
+
+    local u1 = cordis.async(function()
+      return fiber:update({ value = 1 })
+    end)()
+    paused1:await()
+    cordis.await(fiber:update({ value = 2 }))
+    open1()
+    cordis.await(u1)
+    expect(commits).to.deep.equal({ 2 })
+    expect(fiber.config.value).to.equal(2)
+    expect(applied).to.deep.equal({ 0, 2 })
+  end)
+
+  -- #15: Fiber:leak preserves raw disposer identity
+  it("transfers raw disposer ownership via Fiber:leak()", function()
+    local root = U.root()
+    local cleanup = spy.fn()
+    local source = cordis.await(root:use(function()
+      return cleanup
+    end))
+    local target = cordis.await(root:use(function() end))
+
+    expect(source:leak(cleanup)).to.equal(true)
+    expect(source:leak(cleanup)).to.equal(false)
+    target.ctx:effect(function()
+      return cleanup
+    end)
+
+    cordis.await(source:dispose())
+    expect(cleanup).to.have.length(0)
+    cordis.await(target:dispose())
+    expect(cleanup).to.have.length(1)
+  end)
+
+  -- #16: clear _store references on consumer disposal
+  it("releases _store service references when a consumer fiber is disposed", function()
+    local root = U.root()
+    local weak = setmetatable({}, { __mode = "v" })
+    local function createProvider()
+      local payload = { secret = "large-impl" }
+      weak.payload = payload
+      return root:use(function(ctx)
+        ctx:provide("ephemeral", payload)
+      end)
+    end
+    local provider = cordis.await(createProvider())
+
+    local activeConsumer = cordis.await(root:inject({ "ephemeral" }, function() end))
+    local pendingConsumer = root:inject({ "ephemeral", "neverProvided" }, function() end)
+    U.sleep(0)
+    expect(activeConsumer.state).to.equal(FiberState.ACTIVE)
+    expect(pendingConsumer.state).to.equal(FiberState.PENDING)
+
+    -- Dispose consumers first, then dispose provider while still holding consumer references
+    cordis.await(activeConsumer:dispose())
+    cordis.await(pendingConsumer:dispose())
+    expect(activeConsumer._store).to.equal(nil)
+    expect(pendingConsumer._store).to.equal(nil)
+    expect(activeConsumer:pending()).to.deep.equal({})
+    expect(pendingConsumer:pending()).to.deep.equal({})
+
+    cordis.await(provider:dispose())
+    provider = nil
+    collectgarbage()
+    collectgarbage()
+    expect(weak.payload).to.equal(nil)
+  end)
+
+  -- #17: skip unregistered log exporters mid-dispatch
+  it("skips log exporters unregistered mid-dispatch and visits newly added ones", function()
+    local root = U.root()
+    root.logger.exporters:clear()
+    local seen = {}
+    local disposeSecond, disposeThird
+
+    root.logger:exporter({
+      levels = { default = 3 },
+      export = function(msg)
+        seen[#seen + 1] = "first:" .. msg.args[1]
+        if disposeSecond then
+          disposeSecond()
+          disposeSecond = nil
+          disposeThird = root.logger:exporter({
+            levels = { default = 3 },
+            export = function(m)
+              seen[#seen + 1] = "third:" .. m.args[1]
+            end,
+          })
+        end
+      end,
+    })
+    disposeSecond = root.logger:exporter({
+      levels = { default = 3 },
+      export = function(msg)
+        seen[#seen + 1] = "second:" .. msg.args[1]
+      end,
+    })
+
+    root.logger:info("hello")
+    expect(seen).to.deep.equal({ "first:hello", "third:hello" })
+    if disposeThird then
+      disposeThird()
+    end
+  end)
+
+  -- #18: safe listener removal during filter evaluation
+  it("safely handles listener removal inside Context.filter during emit, bail, and resolve", function()
+    local root = U.root()
+    local S = cordis.symbols
+    for _, mode in ipairs({ "emit", "bail", "resolve" }) do
+      local calls = {}
+      local c1 = root:extend({ tag = 1 })
+      local c2 = root:extend({ tag = 2 })
+      local c3 = root:extend({ tag = 3 })
+      local off1, off2, off3
+      off1 = c1:on("filt", function()
+        calls[#calls + 1] = 1
+      end)
+      off2 = c2:on("filt", function()
+        calls[#calls + 1] = 2
+      end)
+      off3 = c3:on("filt", function()
+        calls[#calls + 1] = 3
+        return "hit-3"
+      end)
+
+      local thisArg = cordis.proto.create(root)
+      thisArg[S.filter] = function(_, target)
+        if target.tag == 1 then
+          off2()
+          return true
+        end
+        return target.tag == 3
+      end
+
+      if mode == "emit" then
+        root:emit(thisArg, "filt")
+        expect(calls).to.deep.equal({ 1, 3 })
+      elseif mode == "bail" then
+        local res = root:bail(thisArg, "filt")
+        expect(res).to.equal("hit-3")
+        expect(calls).to.deep.equal({ 1, 3 })
+      else
+        local _, hooks = root.events:resolve("emit", thisArg, "filt")
+        expect(#hooks).to.equal(2)
+        expect(hooks[1].ctx).to.equal(c1)
+        expect(hooks[2].ctx).to.equal(c3)
+      end
+
+      off1()
+      off2()
+      off3()
+    end
+  end)
+
+  -- #19: rawequal for framework sentinels and Future self-resolution (keeping false bail excluded)
+  it("uses rawequal for framework sentinels and Future self-resolution while excluding false bail", function()
+    local root = U.root()
+    local host = U.host()
+    local eqCalls = 0
+    local deceptive = setmetatable({ ok = true }, {
+      __eq = function()
+        eqCalls = eqCalls + 1
+        return true
+      end,
+    })
+    local throwingEq = setmetatable({ ok = true }, {
+      __call = function() end,
+      __eq = function()
+        error("should not invoke __eq")
+      end,
+    })
+
+    -- bail keeps false excluded and does not trigger __eq on user tables
+    local bailOrder = {}
+    root:on("eq-bail", function()
+      bailOrder[#bailOrder + 1] = "false"
+      return false
+    end)
+    root:on("eq-bail", function()
+      bailOrder[#bailOrder + 1] = "deceptive"
+      return deceptive
+    end)
+    local bailed = root:bail("eq-bail")
+    expect(rawequal(bailed, deceptive)).to.equal(true)
+    expect(bailOrder).to.deep.equal({ "false", "deceptive" })
+    expect(eqCalls).to.equal(0)
+
+    -- thisArg with throwing __eq does not trigger __eq in isThisArg
+    local receivedThis
+    root:on("eq-this", function(arg)
+      receivedThis = arg
+    end)
+    root:emit(throwingEq, "eq-this")
+    expect(rawequal(receivedThis, throwingEq)).to.equal(true)
+
+    -- Future.resolve / resolveWith does not trigger __eq on self-resolution check
+    local resolved1 = cordis.Future.resolve(host, deceptive):await()
+    expect(rawequal(resolved1, deceptive)).to.equal(true)
+    local resolved2 = cordis.Future.resolve(host, throwingEq):await()
+    expect(rawequal(resolved2, throwingEq)).to.equal(true)
+    expect(eqCalls).to.equal(0)
+
+    -- Actual self-resolution still rejects
+    local f, resolve = cordis.Future.withResolvers(host)
+    resolve(f)
+    expect(f).to.reject("cannot resolve a future with itself")
+
+    -- Fiber:_execute does not trigger __eq when returning a table with __eq
+    local f2 = cordis.await(root:use(function()
+      return throwingEq
+    end))
+    expect(f2.state).to.equal(FiberState.ACTIVE)
+
+    -- Fiber:_reload does not trigger __eq when rejecting with a table carrying __eq
+    root.logger.error = spy.fn()
+    local f3 = root:use(function()
+      error(throwingEq, 0)
+    end)
+    expect(f3:await()).to.reject()
+    expect(f3.state).to.equal(FiberState.FAILED)
+  end)
+
+  -- #22: roll back empty runtime after failed fiber registration
+  it("removes newly created empty runtime when fiber registration fails during parent unload", function()
+    local root = U.root()
+    local Comp = function() end
+    local res = {}
+    local parent = cordis.await(root:use(function(ctx)
+      return function()
+        res.beforeSize = root.registry.size
+        res.ok, res.err = pcall(function()
+          ctx:use(Comp)
+        end)
+      end
+    end))
+    cordis.await(parent:restart())
+    expect(res.ok).to.equal(false)
+    expect(res.err.message).to.equal("cannot create effect on inactive context")
+    expect(root.registry:has(Comp)).to.equal(false)
+    expect(root.registry.size).to.equal(res.beforeSize)
+  end)
+
+  -- #23: invalidate shadowed child mixin caches by actual resolved source
+  it("invalidates cached mixin methods when a shadowed source method on a child context changes", function()
+    local root = U.root()
+    local Svc = cordis.class("ShadowMixinSvc")
+    function Svc:constructor(tag)
+      self.tag = tag
+    end
+    function Svc:ping()
+      return self.tag .. ":v1"
+    end
+
+    local rootInst = Svc.new("root")
+    local childInst = Svc.new("child")
+    childInst.ping = function(self)
+      return self.tag .. ":b1"
+    end
+
+    local rootTarget = cordis.proto._state[root].target
+    cordis.proto.defineOwn(rootTarget, "shadowSrc", rootInst)
+    root:mixin("shadowSrc", { "ping" })
+
+    -- 1. rootHandler path: child context shadows shadowSrc
+    local child = root:extend({ shadowSrc = childInst })
+    expect(root:ping()).to.equal("root:v1")
+    expect(child:ping()).to.equal("child:b1")
+
+    -- Replace shadowed method on childInst: child:ping() must see b2, not stale b1
+    childInst.ping = function(self)
+      return self.tag .. ":b2"
+    end
+    expect(child:ping()).to.equal("child:b2")
+    expect(root:ping()).to.equal("root:v1")
+
+    -- 2. Custom proxy wrapping child (tests noShadowKey target check in rootHandler)
+    local wrappedChild = cordis.proto.proxy(child, {})
+    expect(wrappedChild:ping()).to.equal("child:b2")
+    childInst.ping = function(self)
+      return self.tag .. ":b3"
+    end
+    expect(wrappedChild:ping()).to.equal("child:b3")
+
+    -- 3. reflect.handler path directly
+    local reflect = require("cordis.reflect")
+    local plainBase = cordis.proto.create(nil, {
+      reflect = root.reflect,
+      events = root.events,
+      [cordis.symbols.isolate] = root[cordis.symbols.isolate],
+      shadowSrc = rootInst,
+    })
+    local plainChild = cordis.proto.create(plainBase, { shadowSrc = childInst })
+    local rProxy = cordis.proto.proxy(plainChild, reflect.handler)
+    expect(rProxy:ping()).to.equal("child:b3")
+    childInst.ping = function(self)
+      return self.tag .. ":b4"
+    end
+    expect(rProxy:ping()).to.equal("child:b4")
+  end)
+end)

@@ -25,7 +25,7 @@ local NULL = symbols.null
 
 local function isObject(value)
   local t = type(value)
-  return (t == "table" and getmetatable(value) ~= Symbol and value ~= NULL) or t == "function"
+  return (t == "table" and not rawequal(getmetatable(value), Symbol) and not rawequal(value, NULL)) or t == "function"
 end
 M.isObject = isObject
 

@@ -347,7 +347,8 @@ describe("Fiber: concurrent updates", function()
     all({ wrap(updating), wrap(disposing) })
 
     expect(applied).to.deep.equal({ 1 })
-    expect(disposed.calls).to.have.length(1)
+    -- on hosts with cancellable capture, dispose cancels the suspended async apply before it returns `disposed`
+    expect(disposed.calls).to.have.length(U.host().capture and 0 or 1)
     expect(fiber.state).to.equal(FiberState.DISPOSED)
     cordis.await(root.fiber:dispose())
   end)

@@ -457,6 +457,203 @@ describe("host.capture, cancellable apply", function()
     end)
   end)
 
+  -- #14: async component bodies preserve cancellation ownership
+  it("cancels cordis.async, Service.init async, and asyncIter component bodies on dispose", function()
+    withContexts({}, function(sched, root)
+      -- 1. cordis.async function component
+      local gate1 = sched.host.latch()
+      local log1 = {}
+      local f1 = root:use(cordis.async(function()
+        local _ <close> = setmetatable({}, {
+          __close = function()
+            log1[#log1 + 1] = "closed"
+          end,
+        })
+        log1[#log1 + 1] = "applying"
+        gate1:wait()
+        log1[#log1 + 1] = "resumed"
+      end))
+      sched.host.sleep(0)
+      expect(f1.state).to.equal(FiberState.LOADING)
+      cordis.await(f1:dispose())
+      gate1:open()
+      sched.host.sleep(0)
+      expect(f1.state).to.equal(FiberState.DISPOSED)
+      expect(log1).to.deep.equal({ "applying", "closed" })
+
+      -- 2. Service with cordis.async [Service.init]
+      local gate2 = sched.host.latch()
+      local log2 = {}
+      local AsyncSvc = cordis.class("AsyncInitSvc", cordis.Service)
+      function AsyncSvc:constructor(ctx)
+        cordis.Service.constructor(self, ctx, "asyncinit")
+      end
+      AsyncSvc[cordis.Service.init] = cordis.async(function()
+        local _ <close> = setmetatable({}, {
+          __close = function()
+            log2[#log2 + 1] = "closed"
+          end,
+        })
+        log2[#log2 + 1] = "applying"
+        gate2:wait()
+        log2[#log2 + 1] = "resumed"
+      end)
+      local f2 = root:use(AsyncSvc)
+      sched.host.sleep(0)
+      expect(f2.state).to.equal(FiberState.LOADING)
+      cordis.await(f2:dispose())
+      gate2:open()
+      sched.host.sleep(0)
+      expect(f2.state).to.equal(FiberState.DISPOSED)
+      expect(log2).to.deep.equal({ "applying", "closed" })
+
+      -- 3. cordis.asyncIter component
+      local gate3 = sched.host.latch()
+      local log3 = {}
+      local f3 = root:use(cordis.asyncIter(function()
+        local _ <close> = setmetatable({}, {
+          __close = function()
+            log3[#log3 + 1] = "closed"
+          end,
+        })
+        log3[#log3 + 1] = "applying"
+        gate3:wait()
+        log3[#log3 + 1] = "resumed"
+      end))
+      sched.host.sleep(0)
+      expect(f3.state).to.equal(FiberState.LOADING)
+      cordis.await(f3:dispose())
+      gate3:open()
+      sched.host.sleep(0)
+      expect(f3.state).to.equal(FiberState.DISPOSED)
+      expect(log3).to.deep.equal({ "applying", "closed" })
+
+      -- 4. Cancellation ownership persists across fiber:update() epoch change before dispose
+      local gate4 = sched.host.latch()
+      local log4 = {}
+      local f4 = root:use(
+        cordis.async(function(_, cfg)
+          local _ <close> = setmetatable({}, {
+            __close = function()
+              log4[#log4 + 1] = "closed:" .. cfg.v
+            end,
+          })
+          log4[#log4 + 1] = "applying:" .. cfg.v
+          gate4:wait()
+          log4[#log4 + 1] = "resumed:" .. cfg.v
+        end),
+        { v = 1 }
+      )
+      sched.host.sleep(0)
+      expect(f4.state).to.equal(FiberState.LOADING)
+      f4:update({ v = 2 })
+      cordis.await(f4:dispose())
+      gate4:open()
+      sched.host.sleep(0)
+      expect(f4.state).to.equal(FiberState.DISPOSED)
+      expect(log4).to.deep.equal({ "applying:1", "closed:1" })
+    end)
+  end)
+
+  -- #15: Fiber:leak preserves raw disposer identity under host.capture()
+  it("preserves raw disposer identity for Fiber:leak() under capture", function()
+    both(function(sched, root)
+      local seen = {}
+      local function rawDispose()
+        seen[#seen + 1] = sched.context()
+      end
+      local source, target
+      local ready = sched.host.latch()
+      local count = 0
+      sched.spawnAs("tool", function()
+        future.enter(sched.host)
+        source = root:use(function()
+          return rawDispose
+        end)
+        count = count + 1
+        if count == 2 then
+          ready:open()
+        end
+      end)
+      sched.spawnAs("peer", function()
+        future.enter(sched.host)
+        target = root:use(function() end)
+        count = count + 1
+        if count == 2 then
+          ready:open()
+        end
+      end)
+      ready:wait()
+      cordis.await(source)
+      cordis.await(target)
+
+      expect(source:leak(rawDispose)).to.equal(true)
+      expect(source:leak(rawDispose)).to.equal(false)
+      local adopted = sched.host.latch()
+      sched.spawnAs("peer", function()
+        future.enter(sched.host)
+        target.ctx:effect(function()
+          return rawDispose
+        end)
+        adopted:open()
+      end)
+      adopted:wait()
+      cordis.await(source:dispose())
+      expect(seen).to.deep.equal({})
+      cordis.await(target:dispose())
+      expect(seen).to.deep.equal({ "peer" })
+    end)
+  end)
+
+  -- #17: skip unregistered log exporters while keeping execution contexts
+  it("skips exporters unregistered mid-dispatch while preserving captured contexts for remaining ones", function()
+    both(function(sched, root)
+      root.logger.exporters:clear()
+      local seen = {}
+      local disposeSecond
+      local ready = sched.host.latch()
+      local count = 0
+      local function reg(label, exp)
+        sched.spawnAs(label, function()
+          future.enter(sched.host)
+          local d = root.logger:exporter(exp)
+          if label == "exp2" then
+            disposeSecond = d
+          end
+          count = count + 1
+          if count == 3 then
+            ready:open()
+          end
+        end)
+      end
+      reg("exp1", {
+        levels = { default = 3 },
+        export = function()
+          seen[#seen + 1] = "exp1:" .. sched.context()
+          if disposeSecond then
+            disposeSecond()
+            disposeSecond = nil
+          end
+        end,
+      })
+      reg("exp2", {
+        levels = { default = 3 },
+        export = function()
+          seen[#seen + 1] = "exp2:" .. sched.context()
+        end,
+      })
+      reg("exp3", {
+        levels = { default = 3 },
+        export = function()
+          seen[#seen + 1] = "exp3:" .. sched.context()
+        end,
+      })
+      ready:wait()
+      root.logger:info("check")
+      expect(seen).to.deep.equal({ "exp1:exp1", "exp3:exp3" })
+    end)
+  end)
+
   describe("lifecycle coverage under capture", function()
     local function waitActive(root, fiber)
       if fiber.state == FiberState.ACTIVE then

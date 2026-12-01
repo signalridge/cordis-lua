@@ -421,9 +421,23 @@ function RegistryService:use(component, config, options)
   end
   ctx.fiber:assertActive()
 
-  local runtime = raw._internal:get(callback) or raw:_create(callback, target)
+  local runtime = raw._internal:get(callback)
+  local created = false
+  if not runtime then
+    runtime = raw:_create(callback, target)
+    created = true
+  end
   local Fiber = require("cordis.fiber").Fiber
-  return Fiber.new(ctx, config, Inject.resolve(proto.get(target, "inject", target)), runtime, opts)
+  local ok, result = pcall(function()
+    return Fiber.new(ctx, config, Inject.resolve(proto.get(target, "inject", target)), runtime, opts)
+  end)
+  if not ok then
+    if created and runtime.fibers:length() == 0 and rawequal(raw._internal:get(callback), runtime) then
+      raw:_unregister(runtime)
+    end
+    error(result, 0)
+  end
+  return result
 end
 
 return M

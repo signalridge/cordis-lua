@@ -656,10 +656,25 @@ function Entry:_registered()
   return self.parent.tree.store[self.options.id] == self
 end
 
+function Entry:_isGroupEntry()
+  if not self:_registered() then
+    return false
+  end
+  if self.innerFiber and self.innerFiber.uid ~= nil then
+    local cb = self.innerFiber.runtime.callback
+    return isSubclassOf(cb, EntryGroup) or isSubclassOf(cb, treeModule.EntryTree)
+  end
+  return self.options.group == true
+    and (self._initTask ~= nil or (self.outerFiber ~= nil and self.outerFiber.uid ~= nil))
+end
+
 function Entry:_start(ctx, component)
   local Context = cordis.Context
   if not self:_registered() then
     return
+  end
+  if not isSubclassOf(component, EntryGroup) and not isSubclassOf(component, treeModule.EntryTree) then
+    self.subgroup = nil
   end
   -- a group still starts; its verdict only reaches its children
   self:_resolveDisabled(ctx)

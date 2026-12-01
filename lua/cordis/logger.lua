@@ -386,8 +386,7 @@ function Logger:_method(type_, level)
     local sn = service._snMessage
     local host = service.ctx.host
     local ts = (host and host.now and host.now()) or (os and os.time and os.time() * 1000) or 0
-    for _, entry in ipairs(service.exporters:entries()) do
-      local id, exporter = entry[1], entry[2]
+    for id, exporter in service.exporters:pairs() do
       local levels = exporter.levels
       local targetLevel = (levels and (levels[this.name] or levels.default)) or this.level or LoggerLevel.INFO
       if targetLevel >= level then

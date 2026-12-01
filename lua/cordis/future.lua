@@ -433,15 +433,7 @@ M.CANCELLED = setmetatable({}, {
   end,
 })
 
----Start a user callback as its own task in `scope` and return a Future of its
----result (with `scope` nil: call it inline, as `M.call`). When the
----scope's `spawn` returns a handle with `cancel`, a second value is returned, a
----function that cancels the task if it has started and not finished, and then
----rejects the Future with `M.CANCELLED`.
-function M.start(host, scope, fn, ...)
-  if scope == nil then
-    return M.call(host, fn, ...)
-  end
+local function startTask(host, scope, callFn, fn, ...)
   local args = table.pack(...)
   local f, resolve, reject = Future.withResolvers(host)
   local started, done = false, false
@@ -456,7 +448,7 @@ function M.start(host, scope, fn, ...)
         removeWaitDep(f, taskCo)
       end,
     }, CLOSE_MT)
-    local ok, result = pcall(M.call, host, fn, table.unpack(args, 1, args.n))
+    local ok, result = pcall(callFn, fn, table.unpack(args, 1, args.n))
     removeWaitDep(f, taskCo)
     done = true
     if ok then
@@ -481,6 +473,24 @@ function M.start(host, scope, fn, ...)
       end
   end
   return f
+end
+
+local function callWithHost(host)
+  return function(fn, ...)
+    return M.call(host, fn, ...)
+  end
+end
+
+---Start a user callback as its own task in `scope` and return a Future of its
+---result (with `scope` nil: call it inline, as `M.call`). When the
+---scope's `spawn` returns a handle with `cancel`, a second value is returned, a
+---function that cancels the task if it has started and not finished, and then
+---rejects the Future with `M.CANCELLED`.
+function M.start(host, scope, fn, ...)
+  if scope == nil then
+    return M.call(host, fn, ...)
+  end
+  return startTask(host, scope, callWithHost(host), fn, ...)
 end
 
 -- functions the library itself hands to its effects (bookkeeping disposers):
@@ -571,7 +581,7 @@ local function resolveWith(self, value)
   if self._state ~= PENDING or self._locked then
     return
   end
-  if value == self then
+  if rawequal(value, self) then
     return settle(self, REJECTED, "cannot resolve a future with itself")
   end
   if isFuture(value) then
@@ -593,6 +603,9 @@ local function resolveWith(self, value)
     local ok, fut = pcall(toFuture, value)
     if not ok then
       return settle(self, REJECTED, fut)
+    end
+    if rawequal(fut, self) then
+      return settle(self, REJECTED, "cannot resolve a future with itself")
     end
     fut._handled = true
     addWaitDep(self, fut)
@@ -1015,24 +1028,22 @@ local function findHost(args)
   end
 end
 
----Run the async function on `host`; returns a Future of its result.
+local function invokePlain(fn, ...)
+  return fn(...)
+end
+
+---Run the async function on `host`; returns a Future of its result (and an
+---optional cancellation function when spawned in a cancellable `scope`).
 function AsyncFunction:spawn(host, ...)
+  -- the body runs in the execution context of the call
+  local scope = M.capture(host)
+  if scope then
+    return startTask(host, scope, invokePlain, self.fn, ...)
+  end
   local args = table.pack(...)
   local fn = self.fn
   local f, resolve, reject = Future.withResolvers(host)
-  -- the body runs in the execution context of the call
-  local scope = M.capture(host)
-  local spawn = scope
-      and function(body)
-        scope.spawn(function()
-          taskHosts[coroutine.running()] = host
-          body()
-        end)
-      end
-    or function(body)
-      M.spawn(host, body)
-    end
-  spawn(function()
+  M.spawn(host, function()
     local childCo = coroutine.running()
     addWaitDep(f, childCo)
     local _ <close> = setmetatable({
@@ -1057,7 +1068,8 @@ function AsyncFunction:__call(...)
   if not host then
     error("cordis.async: no host available; call it from a cordis task or pass a Context / Future argument", 2)
   end
-  return AsyncFunction.spawn(self, host, ...)
+  local f = AsyncFunction.spawn(self, host, ...)
+  return f
 end
 
 ---`async function`: returns a callable that, on every call, runs `fn` in a new
@@ -1070,6 +1082,16 @@ end
 ---Call `fn` (a plain function, callable table or AsyncFunction) on behalf of
 ---the library: an AsyncFunction is spawned on `host` directly.
 function M.call(host, fn, ...)
+  if getmetatable(fn) == AsyncFunction then
+    local f = AsyncFunction.spawn(fn, host, ...)
+    return f
+  end
+  return fn(...)
+end
+
+---Like `M.call`, also returning the cancellation handle when `fn` is an
+---`AsyncFunction` spawned in a cancellable execution scope.
+function M.callCancellable(host, fn, ...)
   if getmetatable(fn) == AsyncFunction then
     return AsyncFunction.spawn(fn, host, ...)
   end
