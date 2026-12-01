@@ -323,4 +323,135 @@ describe("Future regressions", function()
     expect(ok).to.equal(false)
     expect(tostring(err):find("cannot await", 1, true) ~= nil).to.equal(true)
   end)
+
+  it("uses rawequal for WAITER/ADOPT sentinels without invoking __eq (#19, #35)", function()
+    local eqCalls = 0
+    local cb = setmetatable({}, {
+      __call = function(_, v)
+        return v * 10
+      end,
+      __eq = function()
+        eqCalls = eqCalls + 1
+        return true
+      end,
+    })
+
+    local sched = require("cordis.host.coroutine").new({ eager = true, contexts = true })
+    local ok, err = sched.drive(function()
+      local scope = sched.host.capture()
+      local customHost = {
+        spawn = sched.host.spawn,
+        latch = function()
+          local inner = sched.host.latch()
+          return setmetatable({
+            open = function(_, ...)
+              return inner:open(...)
+            end,
+            wait = function(_, ...)
+              return inner:wait(...)
+            end,
+          }, {
+            __eq = function()
+              eqCalls = eqCalls + 1
+              return true
+            end,
+          })
+        end,
+      }
+
+      -- Single-reaction dispatchReaction
+      local p1, r1 = Future.withResolvers(customHost)
+      local d1 = p1:next(cb)
+      r1(3)
+      expect(d1:await()).to.equal(30)
+      expect(eqCalls).to.equal(0)
+
+      -- Single-slot waiter cancellation with __eq latch
+      local p2 = Future.withResolvers(customHost)
+      local hSingle = scope.spawn(function()
+        p2:await()
+      end)
+      hSingle.cancel()
+      expect(p2._r1).to.equal(nil)
+      expect(eqCalls).to.equal(0)
+
+      -- Multi-reaction dispatchReaction + waiter cancellation with __eq latch
+      local p3, r3 = Future.withResolvers(customHost)
+      local hHead = scope.spawn(function()
+        p3:await()
+      end)
+      local d3 = p3:next(cb)
+      hHead.cancel()
+      expect(eqCalls).to.equal(0)
+      r3(4)
+      expect(d3:await()).to.equal(40)
+      expect(eqCalls).to.equal(0)
+    end)
+    expect(ok).to.equal(true, err)
+  end)
+
+  it("compacts cancelled await waiters and clears empty _reactions while preserving FIFO (#35)", function()
+    local sched = require("cordis.host.coroutine").new({ eager = true, contexts = true })
+    local ok, err = sched.drive(function()
+      local host = sched.host
+      local scope = host.capture()
+
+      -- 1. 1 live next() + 100 await()/cancel cycles keeps _reactions.n bounded
+      local p1, r1 = Future.withResolvers(host)
+      local d1 = p1:next(function(v)
+        return v + 1
+      end)
+      for _ = 1, 100 do
+        local h = scope.spawn(function()
+          p1:await()
+        end)
+        h.cancel()
+      end
+      expect(p1._reactions ~= nil).to.equal(true)
+      expect(p1._reactions.live).to.equal(1)
+      expect(p1._reactions.n <= 4).to.equal(true)
+      r1(41)
+      expect(d1:await()).to.equal(42)
+
+      -- 2. Cancelling all overlapping waiters clears _reactions completely
+      local p2 = Future.withResolvers(host)
+      local h1 = scope.spawn(function()
+        p2:await()
+      end)
+      local h2 = scope.spawn(function()
+        p2:await()
+      end)
+      expect(p2._reactions.live).to.equal(2)
+      h1.cancel()
+      h2.cancel()
+      expect(p2._reactions).to.equal(nil)
+      expect(p2._r1).to.equal(nil)
+
+      -- 3. Leading/middle-hole compaction bounds _reactions.n and preserves FIFO order
+      local p3, r3 = Future.withResolvers(host)
+      local handles = {}
+      for i = 1, 20 do
+        handles[i] = scope.spawn(function()
+          p3:await()
+        end)
+      end
+      local order = {}
+      local dFirst = p3:next(function()
+        order[#order + 1] = "first"
+      end)
+      local dSecond = p3:next(function()
+        order[#order + 1] = "second"
+      end)
+      for i = 1, 20 do
+        handles[i].cancel()
+      end
+      expect(p3._reactions.live).to.equal(2)
+      expect(p3._reactions.n <= 8).to.equal(true)
+      r3("go")
+      dFirst:await()
+      dSecond:await()
+      expect(order).to.deep.equal({ "first", "second" })
+    end)
+    expect(ok).to.equal(true, err)
+  end)
 end)

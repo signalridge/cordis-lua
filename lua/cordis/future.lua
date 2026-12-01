@@ -727,9 +727,9 @@ local runNextReaction
 local settle
 
 local function dispatchReaction(host, parent, r1, r2, r3, r4, state, value)
-  if r2 == WAITER then
+  if rawequal(r2, WAITER) then
     enqueue1(host, openLatch, r1)
-  elseif r2 == ADOPT then
+  elseif rawequal(r2, ADOPT) then
     enqueue3(host, settle, r1, state, value)
   else
     enqueue7(host, runNextReaction, r1, parent, r2, r3, r4, state, value)
@@ -783,8 +783,9 @@ local function subscribe(self, r1, r2, r3, r4)
       reactions[n + 3] = r3
       reactions[n + 4] = r4
       reactions.n = n + 4
+      reactions.live = reactions.live + 1
     elseif self._r1 ~= nil then
-      self._reactions = { self._r1, self._r2, self._r3, self._r4, r1, r2, r3, r4, n = 8 }
+      self._reactions = { self._r1, self._r2, self._r3, self._r4, r1, r2, r3, r4, n = 8, live = 2 }
       self._r1, self._r2, self._r3, self._r4 = nil, nil, nil, nil
     else
       self._r1, self._r2, self._r3, self._r4 = r1, r2, r3, r4
@@ -1073,13 +1074,40 @@ function Future:await()
             end
             awaitCycleErr[co] = nil
             if self._state == PENDING then
-              if self._r1 == latch and self._r2 == WAITER then
+              if rawequal(self._r1, latch) and rawequal(self._r2, WAITER) then
                 self._r1, self._r2, self._r3, self._r4 = nil, nil, nil, nil
               elseif self._reactions then
                 local reactions = self._reactions
                 for i = reactions.n - 3, 1, -4 do
-                  if reactions[i] == latch and reactions[i + 1] == WAITER then
+                  if rawequal(reactions[i], latch) and rawequal(reactions[i + 1], WAITER) then
                     reactions[i], reactions[i + 1], reactions[i + 2], reactions[i + 3] = nil, nil, nil, nil
+                    local live = reactions.live - 1
+                    reactions.live = live
+                    if live == 0 then
+                      self._reactions = nil
+                    else
+                      local n = reactions.n
+                      while n > 0 and reactions[n - 3] == nil do
+                        n = n - 4
+                      end
+                      reactions.n = n
+                      if n > 8 and live * 8 <= n then
+                        local compact = { live = live }
+                        local w = 0
+                        for j = 1, n, 4 do
+                          local r1 = reactions[j]
+                          if r1 ~= nil then
+                            compact[w + 1] = r1
+                            compact[w + 2] = reactions[j + 1]
+                            compact[w + 3] = reactions[j + 2]
+                            compact[w + 4] = reactions[j + 3]
+                            w = w + 4
+                          end
+                        end
+                        compact.n = w
+                        self._reactions = compact
+                      end
+                    end
                     break
                   end
                 end

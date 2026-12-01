@@ -1852,6 +1852,113 @@ describe("cordis hot-path storage and dispatch invariants", function()
     expect(proxyEventsOn:once("b/proxied", function() end)).to.equal("proxied-on")
     expect(proxyEventsReg:on("b/proxied", function() end)).to.equal("proxied-register")
 
+    local proxyRegUse = trace.withProps(rawRegistry, {
+      use = function()
+        return "proxied-reg-use"
+      end,
+    })
+    expect(proxyRegUse:inject({}, function() end)).to.equal("proxied-reg-use")
+    expect(proxyRegUse:plugin(function() end)).to.equal("proxied-reg-use")
+
+    local proxyForwardCalls = 0
+    local proxyRegForward = trace.withProps(rawRegistry, {
+      _forward = function()
+        proxyForwardCalls = proxyForwardCalls + 1
+        return nil
+      end,
+    })
+    expect(proxyRegForward:has(function() end)).to.equal(false)
+    expect(proxyRegForward:get(function() end)).to.equal(nil)
+    local okProxyForward = pcall(function()
+      proxyRegForward:use(function() end)
+    end)
+    expect(okProxyForward).to.equal(false)
+    expect(proxyForwardCalls).to.equal(3)
+
+    local proxyResolveCalls = 0
+    local proxyRegResolve = trace.withProps(rawRegistry, {
+      resolve = function()
+        proxyResolveCalls = proxyResolveCalls + 1
+        return nil
+      end,
+    })
+    expect(proxyRegResolve:has(function() end)).to.equal(false)
+    expect(proxyRegResolve:get(function() end)).to.equal(nil)
+    expect(proxyResolveCalls).to.equal(2)
+
+    -- Custom _forward / resolve overrides keep traceable self (so self.ctx == childCtx)
+    local childPlugin = root:plugin(function() end)
+    local childCtx = childPlugin.ctx
+    local targetOld = function() end
+    local targetNew = function() end
+    local repChild = cordis.await(childCtx.registry:use(targetOld))
+
+    local origForward = rawget(rawRegistry, "_forward")
+    local origResolve = rawget(rawRegistry, "resolve")
+    local forwardSeenCtx = {}
+    rawset(rawRegistry, "_forward", function(self, comp)
+      forwardSeenCtx[#forwardSeenCtx + 1] = self.ctx
+      return getmetatable(rawRegistry)._forward(self, comp)
+    end)
+    expect(childCtx.registry:has(targetOld)).to.equal(true)
+    expect(childCtx.registry:get(targetOld) ~= nil).to.equal(true)
+    childCtx.registry:replace(targetOld, targetNew)
+    cordis.await(repChild:await())
+    local usedByChild = cordis.await(childCtx.registry:use(function() end))
+    usedByChild:dispose()
+    rawset(rawRegistry, "_forward", origForward)
+    expect(#forwardSeenCtx).to.equal(6)
+    for i = 1, #forwardSeenCtx do
+      expect(rawequal(forwardSeenCtx[i], childCtx)).to.equal(true)
+    end
+
+    local resolveSeenCtx = {}
+    local targetOld2 = function() end
+    local targetNew2 = function() end
+    local repChild2 = cordis.await(childCtx.registry:use(targetOld2))
+    rawset(rawRegistry, "resolve", function(self, comp)
+      resolveSeenCtx[#resolveSeenCtx + 1] = self.ctx
+      return getmetatable(rawRegistry).resolve(self, comp)
+    end)
+    expect(childCtx.registry:has(targetOld2)).to.equal(true)
+    expect(childCtx.registry:get(targetOld2) ~= nil).to.equal(true)
+    childCtx.registry:replace(targetOld2, targetNew2)
+    cordis.await(repChild2:await())
+    local usedByChild2 = cordis.await(childCtx.registry:use(function() end))
+    usedByChild2:dispose()
+    rawset(rawRegistry, "resolve", origResolve)
+    expect(#resolveSeenCtx >= 5).to.equal(true)
+    for i = 1, #resolveSeenCtx do
+      expect(rawequal(resolveSeenCtx[i], childCtx)).to.equal(true)
+    end
+    childPlugin:dispose()
+
+    -- registry:has / registry:get evaluate component.apply getter at most once when returning nil or throwing
+    local getterCalls = 0
+    local nilApplyComp = setmetatable({}, {
+      __index = function(_, key)
+        if key == "apply" then
+          getterCalls = getterCalls + 1
+          return nil
+        end
+      end,
+    })
+    expect(root.registry:has(nilApplyComp)).to.equal(false)
+    expect(root.registry:get(nilApplyComp)).to.equal(nil)
+    expect(getterCalls).to.equal(2)
+
+    local errGetterCalls = 0
+    local errApplyComp = setmetatable({}, {
+      __index = function(_, key)
+        if key == "apply" then
+          errGetterCalls = errGetterCalls + 1
+          error("apply getter boom")
+        end
+      end,
+    })
+    expect(root.registry:has(errApplyComp)).to.equal(false)
+    expect(errGetterCalls).to.equal(1)
+
     expect(seen).to.deep.equal({ "on:go", "on:stop", "once:1" })
     cordis.await(f:dispose())
   end)

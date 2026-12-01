@@ -218,10 +218,23 @@ function RegistryService:resolve(component)
   end
 end
 
+local function resolveWith(self, raw, component)
+  if rawequal(getmetatable(raw), RegistryService) and rawget(raw, "resolve") == nil then
+    return RegistryService.resolve(self, component)
+  end
+  return self:resolve(component)
+end
+
+local function forwardWith(self, raw, component)
+  if rawequal(getmetatable(raw), RegistryService) and rawget(raw, "_forward") == nil then
+    return RegistryService._forward(self, component)
+  end
+  return self:_forward(component)
+end
+
 function RegistryService:_forward(component)
   local raw = unwrapRegistry(self)
-  local directResolve = rawequal(getmetatable(raw), RegistryService) and rawget(raw, "resolve") == nil
-  local key = directResolve and RegistryService.resolve(raw, component) or raw:resolve(component)
+  local key = resolveWith(self, raw, component)
   local aliases = raw._aliases
   while key do
     local nxt = aliases[key]
@@ -229,7 +242,7 @@ function RegistryService:_forward(component)
       return key, component
     end
     component = nxt
-    key = directResolve and RegistryService.resolve(raw, nxt) or raw:resolve(nxt)
+    key = resolveWith(self, raw, nxt)
   end
 end
 
@@ -251,13 +264,13 @@ end
 
 function RegistryService:get(component)
   local raw = unwrapRegistry(self)
-  local key = raw:_forward(component)
+  local key = forwardWith(self, raw, component)
   return key and raw._internal:get(key)
 end
 
 function RegistryService:has(component)
   local raw = unwrapRegistry(self)
-  local key = raw:_forward(component)
+  local key = forwardWith(self, raw, component)
   return key ~= nil and raw._internal:has(key)
 end
 
@@ -268,11 +281,11 @@ end
 
 function RegistryService:replace(oldComponent, newComponent)
   local raw = unwrapRegistry(self)
-  local oldKey = raw:_forward(oldComponent)
+  local oldKey = forwardWith(self, raw, oldComponent)
   if not oldKey then
     error(invalid(oldComponent), 2)
   end
-  local key = raw:resolve(newComponent)
+  local key = resolveWith(self, raw, newComponent)
   if not key then
     error(invalid(newComponent), 2)
   end
@@ -291,11 +304,11 @@ function RegistryService:replace(oldComponent, newComponent)
 
   local inject = Inject.resolve(proto.get(newComponent, "inject", newComponent))
   -- Re-resolve after user-code `inject` getter in case it mutated the registry.
-  oldKey = raw:_forward(oldComponent)
+  oldKey = forwardWith(self, raw, oldComponent)
   if not oldKey then
     error(invalid(oldComponent), 2)
   end
-  key = raw:resolve(newComponent)
+  key = resolveWith(self, raw, newComponent)
   if not key then
     error(invalid(newComponent), 2)
   end
@@ -311,11 +324,11 @@ function RegistryService:replace(oldComponent, newComponent)
     end
     targetConfig = proto.get(newComponent, "Config", newComponent)
     -- Re-resolve after user-code `name` / `Config` getters before mutating registry state.
-    oldKey = raw:_forward(oldComponent)
+    oldKey = forwardWith(self, raw, oldComponent)
     if not oldKey then
       error(invalid(oldComponent), 2)
     end
-    key = raw:resolve(newComponent)
+    key = resolveWith(self, raw, newComponent)
     if not key then
       error(invalid(newComponent), 2)
     end
@@ -378,25 +391,6 @@ function RegistryService:replace(oldComponent, newComponent)
   return fibers
 end
 
-local protoState = proto._state
-local getmetatable = getmetatable
-local rawget = rawget
-
-local function unwrapRegistry(self)
-  local s = protoState[self]
-  if s and s.handler then
-    local raw = s.target
-    if rawequal(getmetatable(raw), RegistryService) then
-      local tc = s.context
-      local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
-      return raw, ctx
-    end
-  elseif rawequal(getmetatable(self), RegistryService) then
-    return self, rawget(self, "ctx")
-  end
-  return self, self.ctx
-end
-
 function RegistryService:keys()
   local raw = unwrapRegistry(self)
   return raw._internal:keys()
@@ -453,7 +447,7 @@ function RegistryService:use(component, config, options)
   local opts = normalizeUseOptions(options)
   local raw, ctx = unwrapRegistry(self)
   -- check if it's a valid component
-  local callback, target = raw:_forward(component)
+  local callback, target = forwardWith(self, raw, component)
   if not callback then
     error(invalid(component), 2)
   end
