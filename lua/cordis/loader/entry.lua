@@ -68,6 +68,14 @@ function Entry.isOuter(fiber)
   return fiber.runtime ~= nil and fiber.runtime.callback == outer.apply
 end
 
+local function isInnerLive(fiber)
+  if not (fiber and fiber.uid) then
+    return false
+  end
+  local parentFiber = fiber.parent.fiber
+  return not Entry.isOuter(parentFiber) or parentFiber.uid ~= nil
+end
+
 function Entry:constructor(loader)
   local Context = cordis.Context
   self.loader = loader
@@ -77,6 +85,7 @@ function Entry:constructor(loader)
   self.options = {}
   self.inject = proto.create(nil)
   self._disposing = false
+  self._disposals = cordis.ordered.Set.new()
   self._intercept = proto.create(nil)
 
   self.getOuterStack = function()
@@ -276,7 +285,7 @@ function Entry:_patchContext(diff)
         return
       end
       return self:_reconcile(self.outerFiber.ctx, diff, config)
-    elseif self.innerFiber and self.innerFiber.uid then
+    elseif isInnerLive(self.innerFiber) then
       return self:_reconcile(self.ctx, diff, config)
     end
   end)
@@ -328,7 +337,7 @@ end
 -- `async refresh()`
 function Entry:refresh()
   return utils.try(self.ctx.host, function()
-    if self.outerFiber or self.innerFiber then
+    if self.outerFiber or isInnerLive(self.innerFiber) then
       return
     end
     if self:_resolveInject() == nil then
@@ -337,7 +346,7 @@ function Entry:refresh()
     if self:_blocked() then
       return
     end
-    return self:init()
+    return self:init(self:_awaitDisposals())
   end)
 end
 
@@ -369,10 +378,11 @@ function Entry:update(options, create, force)
 
     -- the component and the outer fiber are bound when they are created
     local rebuild = changed or self.options.name ~= legacy.name
-    local active = self.outerFiber or (self.innerFiber and self.innerFiber.uid)
+    local active = self.outerFiber or isInnerLive(self.innerFiber)
     if rebuild or not active then
       -- the disposal is part of the init task, so a concurrent update joins it
-      return self:init(active and self:dispose() or nil)
+      local disposeTask = active and self:dispose() or self:_awaitDisposals()
+      return self:init(disposeTask)
     end
 
     -- step 4: check if options are changed
@@ -395,13 +405,53 @@ function Entry:update(options, create, force)
   end)
 end
 
+function Entry:_trackDisposal(task)
+  if not task or self._disposals:has(task) then
+    return
+  end
+  if Future.is(task) and task:state() ~= "pending" then
+    return
+  end
+  self._disposals:add(task)
+  local EntryTree = treeModule.EntryTree
+  local loader = self.loader
+  local key = EntryTree._beginSettle(loader)
+  local function release()
+    self._disposals:delete(task)
+    EntryTree._endSettle(loader, key)
+  end
+  task:_next(release, release)
+end
+
+function Entry:_awaitDisposals()
+  local tasks, seen = {}, {}
+  for task in self._disposals:pairs() do
+    if (not Future.is(task) or task:state() == "pending") and not seen[task] then
+      seen[task] = true
+      tasks[#tasks + 1] = task
+    end
+  end
+  if self.innerFiber and self.innerFiber.uid == nil and self.innerFiber.inertia then
+    -- Drain all remaining inertia phases (`_reload()` -> `_unload()`), not just the current snapshot.
+    tasks[#tasks + 1] = self.innerFiber:await():_next(function() end, function() end)
+  end
+  if #tasks == 0 then
+    return nil
+  end
+  if #tasks == 1 then
+    return tasks[1]
+  end
+  return Future.allSettled(self.ctx.host, tasks):_next(function() end)
+end
+
 function Entry:dispose()
   local fiber = self.outerFiber or self.innerFiber
   self.outerFiber = nil
   self._reconcileDirty = nil
   self._activeNotify = nil
   self._pendingNotify = nil
-  return self:_dispose(fiber)
+  local task = self:_dispose(fiber)
+  return self:_awaitDisposals() or task
 end
 
 function Entry:_dispose(fiber)
@@ -412,6 +462,9 @@ function Entry:_dispose(fiber)
   self._disposing = false
   if not ok then
     error(result, 0)
+  end
+  if result then
+    self:_trackDisposal(result)
   end
   return result
 end
@@ -496,10 +549,6 @@ function Entry:_reportImport(err)
   self.ctx.logger:error(err)
 end
 
--- per loader (keyed by its store, the same table whichever proxy reads
--- it), the entries whose init settled and whose fibers are still settling
-local settling = setmetatable({}, { __mode = "k" })
-
 -- `async init(disposeTask)`
 function Entry:init(disposeTask)
   local host = self.ctx.host
@@ -514,14 +563,14 @@ function Entry:init(disposeTask)
       self._initTask = nil
     end
   end
+  local EntryTree = treeModule.EntryTree
   return task:next(function()
     release()
     -- failures are already reported by the fiber; we only need it to settle
     -- upstream walks every entry (`loader.getTasks()`) after each one
     -- settles; here only the last of the entries settling at once walks them
     local loader = self.loader
-    local key = loader.store
-    settling[key] = (settling[key] or 0) + 1
+    local key = EntryTree._beginSettle(loader)
     utils.spawn(host, function()
       pcall(function()
         cordis.tick(host)
@@ -532,15 +581,14 @@ function Entry:init(disposeTask)
           self.innerFiber:await():await()
         end
       end)
-      local left = settling[key] - 1
-      settling[key] = left > 0 and left or nil
-      if left > 0 or #loader:getTasks() > 0 then
-        return
-      end
-      self.ctx.reflect:notify({ "loader" })
+      EntryTree._endSettle(loader, key)
     end)
   end, function(err)
     release()
+    local loader = self.loader
+    if loader and not EntryTree._isSettling(loader) and loader.ctx.fiber.uid ~= nil and #loader:getTasks() == 0 then
+      loader.ctx.reflect:notify({ "loader" })
+    end
     error(err, 0)
   end)
 end
@@ -566,8 +614,8 @@ function Entry:_init(disposeTask)
     -- `await disposeTask` yields even when there is nothing to wait for
     cordis.tick(host)
     cordis.await(disposeTask)
-    -- a later update has already rebuilt the entry
-    if self.outerFiber or (self.innerFiber and self.innerFiber.uid) then
+    -- a later update has already rebuilt the entry, or disabled/removed it
+    if self.outerFiber or isInnerLive(self.innerFiber) or not self:_registered() or self:_blocked() then
       return
     end
     self._verdict = nil
@@ -703,6 +751,8 @@ function Entry:_onDispose(fiber)
   self.parent.tree:commit({ id = self.options.id, group = self.parent, options = self.options, legacy = legacy })
   if self.outerFiber then
     self:dispose()
+  else
+    self:_trackDisposal(fiber:await():_next(function() end, function() end))
   end
 end
 
