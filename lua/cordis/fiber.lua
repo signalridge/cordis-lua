@@ -153,6 +153,7 @@ function Fiber:constructor(parent, config, inject, runtime, options)
       this._remove = runtime.fibers:push(this)
       return future.internal(function()
         this.uid = nil
+        this._error = nil
         local host = this.ctx.host
         -- observers on the teardown path are isolated from one another
         this.context.events:_emitIsolated(function(err)
@@ -229,7 +230,9 @@ function Fiber:constructor(parent, config, inject, runtime, options)
 
     local ok2, err2 = pcall(this._refresh, this)
     if not ok2 then
-      this._error = err2
+      if this.uid ~= nil then
+        this._error = err2
+      end
       pcall(function()
         this.ctx.logger:error(err2)
       end)
@@ -905,7 +908,7 @@ function Fiber:_reload()
         return
       end
       -- A superseded load still needs cleanup, but cannot fail the new target.
-      if self._runner.epoch == oldEpoch then
+      if self.uid ~= nil and self._runner.epoch == oldEpoch then
         self._error = err
         self._runner.epoch = INACTIVE
       end

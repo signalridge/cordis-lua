@@ -137,7 +137,7 @@ local function stringify(value, seen)
   end
   seen = seen or {}
   if seen[value] then
-    error(errors.TypeError.new("Converting circular structure to JSON"), 0)
+    return '"[Circular]"'
   end
   seen[value] = true
   local parts = {}
@@ -294,7 +294,15 @@ function Logger.format(exporter, message)
     if type(formatter) == "function" then
       local value = args[i]
       i = i + 1
-      return tostring(formatter(value, exporter, message))
+      local ok, res = pcall(formatter, value, exporter, message)
+      if ok then
+        local okStr, str = pcall(tostring, res)
+        if okStr then
+          return str
+        end
+      end
+      local okVal, valStr = pcall(jsString, value)
+      return okVal and valStr or "[unformattable]"
     end
     return "%" .. char
   end)
@@ -303,9 +311,13 @@ function Logger.format(exporter, message)
   for j = i, n do
     local arg = args[j]
     if type(arg) == "table" and arg ~= symbols.null then
-      arg = oFormatter(arg, exporter, message)
+      local ok, formatted = pcall(oFormatter, arg, exporter, message)
+      if ok then
+        arg = formatted
+      end
     end
-    format = format .. " " .. jsString(arg)
+    local okStr, str = pcall(jsString, arg)
+    format = format .. " " .. (okStr and str or "[unformattable]")
   end
 
   local maxLength = exporter.maxLength or 10240
@@ -338,17 +350,32 @@ end
 -- logger methods are arrow functions upstream; they drop the receiver
 function Logger:_method(type_, level)
   local this = self
-  return function(_, ...)
+  local function emit(seen, ...)
     local args = table.pack(...)
     if args.n == 1 and isError(args[1]) then
       local e = args[1]
+      if seen[e] then
+        return
+      end
       if e.cause ~= nil then
-        this[type_](this, e.cause)
+        seen[e] = true
+        local ok, err = pcall(emit, seen, e.cause)
+        seen[e] = nil
+        if not ok then
+          error(err, 0)
+        end
       elseif isAggregateError(e) and #e.errors > 0 then
         -- An aggregate with no members has nothing to flatten; it is logged
         -- as itself, like any other error.
-        for _, inner in ipairs(e.errors) do
-          this[type_](this, inner)
+        seen[e] = true
+        local ok, err = pcall(function()
+          for _, inner in ipairs(e.errors) do
+            emit(seen, inner)
+          end
+        end)
+        seen[e] = nil
+        if not ok then
+          error(err, 0)
         end
         return
       end
@@ -374,6 +401,9 @@ function Logger:_method(type_, level)
         pcall(future.runSync, host, scope, exporter.export, message)
       end
     end
+  end
+  return function(_, ...)
+    return emit({}, ...)
   end
 end
 

@@ -322,6 +322,79 @@ describe("Fiber", function()
     end, off)
   end)
 
+  it("clears fiber.error and resolves fiber:await() when disposing a FAILED fiber", function()
+    local root = U.root()
+    root.logger.error = spy.fn()
+
+    local fiber = root:use(function()
+      error(cordis.Error.new("boom"))
+    end)
+
+    expect(fiber:await()).to.reject("boom")
+    expect(fiber.state).to.equal(FiberState.FAILED)
+    expect(fiber.error).to.be.ok()
+
+    cordis.await(fiber:dispose())
+
+    expect(fiber.state).to.equal(FiberState.DISPOSED)
+    expect(fiber.error).to.equal(nil)
+    expect(cordis.await(fiber:await())).to.equal(fiber)
+  end)
+
+  it("clears fiber.error and resolves fiber:await() when disposing a fiber still UNLOADING after failure", function()
+    local root = U.root()
+    root.logger.error = spy.fn()
+    local gate, open = cordis.Future.withResolvers(U.host())
+
+    local fiber = root:use(function(ctx)
+      ctx:effect(function()
+        return function()
+          return gate
+        end
+      end)
+      error(cordis.Error.new("boom"))
+    end)
+
+    sleep()
+    expect(fiber.state).to.equal(FiberState.UNLOADING)
+    expect(fiber.error).to.be.ok()
+
+    local awaitingBefore = fiber:await()
+    local disposing = fiber:dispose()
+    expect(fiber.error).to.equal(nil)
+
+    open()
+    cordis.await(disposing)
+
+    expect(fiber.state).to.equal(FiberState.DISPOSED)
+    expect(fiber.error).to.equal(nil)
+    expect(cordis.await(awaitingBefore)).to.equal(fiber)
+    expect(cordis.await(fiber:await())).to.equal(fiber)
+  end)
+
+  it(
+    "keeps fiber.error nil and resolves fiber:await() when internal/status disposes during LOADING and throws",
+    function()
+      local root = U.root()
+      root.logger.error = spy.fn()
+      local fn = function() end
+      local off = root:on("internal/status", function(f)
+        if f.runtime and f.runtime.callback == fn and f.state == FiberState.LOADING then
+          f:dispose()
+          error(cordis.Error.new("status boom"))
+        end
+      end)
+
+      local target = root:use(fn)
+      sleep()
+      off()
+
+      expect(target.state).to.equal(FiberState.DISPOSED)
+      expect(target.error).to.equal(nil)
+      expect(cordis.await(target:await())).to.equal(target)
+    end
+  )
+
   -- fiber.spec.ts:264 (rewritten: Object.getPrototypeOf(fiber) is the fiber itself)
   it("keeps the active dispose sequence stable", function()
     local root = U.root()
