@@ -538,4 +538,121 @@ describe("loader P1 lifecycle fixes: #8, #12", function()
     expect(applies).to.equal(2)
     expect(loader:expectFiber(id).state).to.equal(FiberState.ACTIVE)
   end)
+
+  it("sequences re-enable after self-dispose inside async apply with async disposer", function()
+    local _, loader = T.setup()
+    local gate1, open1 = cordis.Future.withResolvers(loader.ctx.host)
+    local gate2, open2 = cordis.Future.withResolvers(loader.ctx.host)
+    local applies, disposes = 0, 0
+    local plug = loader:mock("asyncself", function(ctx)
+      applies = applies + 1
+      local gen = applies
+      if gen == 1 then
+        ctx.fiber:dispose()
+        return cordis.async(function()
+          gate1:await()
+          return function()
+            gate2:await()
+            disposes = disposes + 1
+          end
+        end)()
+      end
+    end)
+
+    local id = loader:create({ id = "s", name = "asyncself" }):await()
+    T.sleep()
+    expect(applies).to.equal(1)
+    expect(disposes).to.equal(0)
+
+    local reenable = loader:update(id, { disabled = cordis.null })
+    T.sleep()
+    expect(applies).to.equal(1)
+
+    open1()
+    T.sleep()
+    -- Generation 1 is now UNLOADING on gate2; generation 2 must not start yet.
+    expect(applies).to.equal(1)
+    expect(disposes).to.equal(0)
+
+    local settled = false
+    local waiting = loader:await():next(function()
+      settled = true
+    end)
+    T.sleep()
+    expect(settled).to.equal(false)
+    expect(applies).to.equal(1)
+
+    open2()
+    reenable:await()
+    waiting:await()
+    expect(disposes).to.equal(1)
+    expect(applies).to.equal(2)
+    expect(loader:expectFiber(id).state).to.equal(FiberState.ACTIVE)
+    expect(loader.ctx.registry:get(plug).fibers:length()).to.equal(1)
+  end)
+
+  it("waits in tree:await() for pending subtree tasks when the subtree entry is removed or rejected", function()
+    local L2 = require("cordis.loader")
+    local _, loader = T.setup()
+    local gate1, open1 = cordis.Future.withResolvers(loader.ctx.host)
+    local gate2, open2 = cordis.Future.withResolvers(loader.ctx.host)
+    local importDone1, importDone2 = false, false
+
+    local Tree = cordis.class("PendingSubTree", L2.EntryTree)
+    Tree.inject = { "loader" }
+    function Tree:commit() end
+    function Tree:import(name)
+      if name == "slow1" then
+        return cordis.async(function()
+          gate1:await()
+          importDone1 = true
+          return function() end
+        end)()
+      elseif name == "slow2" then
+        return cordis.async(function()
+          gate2:await()
+          importDone2 = true
+          return function() end
+        end)()
+      end
+      return cordis.Future.resolve(self.ctx.host, function() end)
+    end
+    loader.modules.tree = Tree
+
+    loader
+      :read({
+        { id = "t1", name = "tree" },
+        { id = "t2", name = "tree" },
+      })
+      :await()
+
+    local sub1 = loader.store.t1.subtree
+    local sub2 = loader.store.t2.subtree
+    sub1.root:update({ { id = "child1", name = "slow1" } })
+    sub2.root:update({ { id = "child2", name = "slow2" } })
+    T.sleep()
+
+    -- Remove t1 directly, and reject t2 via invalid options in root:update
+    loader:remove("t1")
+    loader.root:update({ { id = "t2", name = 123 } }):await()
+
+    local settled = false
+    local waiting = loader:await():next(function()
+      settled = true
+    end)
+    T.sleep()
+    expect(settled).to.equal(false)
+    expect(importDone1).to.equal(false)
+    expect(importDone2).to.equal(false)
+
+    open1()
+    T.sleep()
+    expect(importDone1).to.equal(true)
+    expect(settled).to.equal(false)
+
+    open2()
+    waiting:await()
+    expect(importDone2).to.equal(true)
+    expect(settled).to.equal(true)
+  end)
 end)

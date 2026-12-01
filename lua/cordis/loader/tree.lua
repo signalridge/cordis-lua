@@ -98,6 +98,24 @@ function EntryTree:_trackDisposal(task)
   task:_next(release, release)
 end
 
+function EntryTree:_trackRemovedEntry(entry)
+  local disposeTask = entry:dispose()
+  self:_trackDisposal(disposeTask)
+  self:_trackDisposal(entry._initTask)
+  if entry.subtree then
+    local subtree = entry.subtree
+    local function sweepSubtree()
+      for _, task in ipairs(subtree:getTasks()) do
+        self:_trackDisposal(task)
+      end
+    end
+    sweepSubtree()
+    if disposeTask and (not Future.is(disposeTask) or disposeTask:state() == "pending") then
+      disposeTask:_next(sweepSubtree, sweepSubtree)
+    end
+  end
+end
+
 EntryTree.__get.context = function(self)
   return self.ctx
 end

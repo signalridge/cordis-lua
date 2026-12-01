@@ -428,11 +428,8 @@ function Entry:_awaitDisposals()
     end
   end
   if self.innerFiber and self.innerFiber.uid == nil and self.innerFiber.inertia then
-    local inertia = self.innerFiber.inertia
-    if (not Future.is(inertia) or inertia:state() == "pending") and not seen[inertia] then
-      seen[inertia] = true
-      tasks[#tasks + 1] = inertia
-    end
+    -- Drain all remaining inertia phases (`_reload()` -> `_unload()`), not just the current snapshot.
+    tasks[#tasks + 1] = self.innerFiber:await():_next(function() end, function() end)
   end
   if #tasks == 0 then
     return nil

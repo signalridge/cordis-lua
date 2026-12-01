@@ -812,7 +812,7 @@ function Fiber:_replace(runtime, inject)
   -- `locate` reads runtime and inject
   resolveEpoch.bump()
   local okReplace, errReplace = pcall(self.context.emit, self.context, "internal/replace", self)
-  if self.uid == nil then
+  if self.uid == nil or self.runtime ~= runtime then
     if not okReplace then
       error(errReplace, 0)
     end
@@ -826,7 +826,13 @@ function Fiber:_replace(runtime, inject)
   self._revision = self._revision + 1
   local okRefresh, errRefresh = pcall(self._refresh, self)
   if not okReplace and not okRefresh then
-    error(errors.AggregateError.new({ errReplace, errRefresh }, "one or more observers failed"), 0)
+    error(
+      errors.AggregateError.new({
+        errReplace == nil and symbols.null or errReplace,
+        errRefresh == nil and symbols.null or errRefresh,
+      }, "one or more observers failed"),
+      0
+    )
   elseif not okReplace then
     error(errReplace, 0)
   elseif not okRefresh then

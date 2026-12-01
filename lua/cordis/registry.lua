@@ -8,6 +8,7 @@ local errors = require("cordis.error")
 local trace = require("cordis.trace")
 local Map = require("cordis.ordered").Map
 local DisposableList = require("cordis.list")
+local injectIndex = require("cordis.inject_index")
 
 local M = {}
 
@@ -275,6 +276,7 @@ function RegistryService:replace(oldComponent, newComponent)
       fiber._remove()
       fiber._remove = target.fibers:push(fiber)
       fiber.runtime = target
+      injectIndex.set(fiber, fiber.inject)
     end
   end
 

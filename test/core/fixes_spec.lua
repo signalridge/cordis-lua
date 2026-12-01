@@ -546,6 +546,36 @@ describe("P1 lifecycle fixes: #9, #10, #11", function()
     expect(oldRt.fibers:length()).to.equal(1)
   end)
 
+  it("does not double-restart fibers when internal/replace re-entrantly replaces into a third component", function()
+    local root = U.root()
+    local old = function() end
+    local nextC = spy.fn()
+    local thirdC = spy.fn()
+    local f1 = cordis.await(root:use(old, "a"))
+    local f2 = cordis.await(root:use(old, "b"))
+
+    local reentered = false
+    local off = root:on("internal/replace", function(fiber)
+      if not reentered and fiber == f1 then
+        reentered = true
+        root.registry:replace(nextC, thirdC)
+      end
+    end)
+
+    root.registry:replace(old, nextC)
+    off()
+    cordis.await(f1:await())
+    cordis.await(f2:await())
+
+    local thirdRt = root.registry:get(thirdC)
+    expect(thirdRt).to.be.ok()
+    expect(root.registry.size).to.equal(1)
+    expect(f1.runtime).to.equal(thirdRt)
+    expect(f2.runtime).to.equal(thirdRt)
+    expect(nextC.calls).to.have.length(0)
+    expect(thirdC.calls).to.have.length(2)
+  end)
+
   -- #10: cancelled initialization Future on a live fiber must fail the fiber, not activate it
   it("fails a live fiber whose initialization rejects with future.CANCELLED", function()
     local root = U.root()
