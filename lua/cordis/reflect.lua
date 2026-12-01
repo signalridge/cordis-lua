@@ -1053,6 +1053,9 @@ function ReflectService:notify(names, filter)
   local function record(ok, err)
     if not ok then
       errs = errs or {}
+      if err == nil then
+        err = symbols.null
+      end
       errs[#errs + 1] = err
     end
   end

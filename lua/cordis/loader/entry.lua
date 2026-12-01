@@ -263,6 +263,7 @@ end
 -- `async _patchContext(diff)`
 function Entry:_patchContext(diff)
   local Context = cordis.Context
+  local config = self.options.config
   return utils.try(self.ctx.host, isolate.patchIsolate, self, function()
     proto.setPrototypeOf(self.ctx, self.parent.ctx)
     proto.setPrototypeOf(self._intercept, self.parent.ctx[Context.intercept])
@@ -274,9 +275,9 @@ function Entry:_patchContext(diff)
       if self.outerFiber.state ~= cordis.FiberState.ACTIVE then
         return
       end
-      return self:_reconcile(self.outerFiber.ctx, diff)
+      return self:_reconcile(self.outerFiber.ctx, diff, config)
     elseif self.innerFiber and self.innerFiber.uid then
-      return self:_reconcile(self.ctx, diff)
+      return self:_reconcile(self.ctx, diff, config)
     end
   end)
 end
@@ -290,8 +291,14 @@ local function includes(list, value)
   return false
 end
 
--- `async _reconcile(ctx, diff)`
-function Entry:_reconcile(ctx, diff)
+-- `async _reconcile(ctx, diff, ...)`
+function Entry:_reconcile(ctx, diff, ...)
+  local config
+  if select("#", ...) > 0 then
+    config = ...
+  else
+    config = self.options.config
+  end
   return utils.try(self.ctx.host, function()
     if not (self.innerFiber and self.innerFiber.uid) then
       -- the reactivation evaluates `disabled`
@@ -302,14 +309,18 @@ function Entry:_reconcile(ctx, diff)
       self:_dispose(self.innerFiber)
       return
     end
-    if includes(diff, "config") or self.options.group then
+    local dirty = self._reconcileDirty
+    if dirty then
+      self._reconcileDirty = nil
+    end
+    if dirty or includes(diff, "config") or self.options.group then
       -- a component that hosts entries, such as a group or an include,
       -- leaves the reports to its entries
       local cb = self.innerFiber.runtime.callback
       if not (isSubclassOf(cb, EntryGroup) or isSubclassOf(cb, treeModule.EntryTree)) then
         self.loader:showLog(self, "reload")
       end
-      return self.innerFiber:update(self.options.config, true)
+      return self.innerFiber:update(config, true)
     end
   end)
 end
@@ -377,7 +388,7 @@ function Entry:update(options, create, force)
         diff[#diff + 1] = key
       end
     end
-    if #diff == 0 and not force then
+    if #diff == 0 and not force and not self._reconcileDirty then
       return
     end
     return self:_patchContext(diff)
@@ -387,6 +398,9 @@ end
 function Entry:dispose()
   local fiber = self.outerFiber or self.innerFiber
   self.outerFiber = nil
+  self._reconcileDirty = nil
+  self._activeNotify = nil
+  self._pendingNotify = nil
   return self:_dispose(fiber)
 end
 

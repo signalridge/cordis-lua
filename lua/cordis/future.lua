@@ -8,6 +8,241 @@ local M = {}
 
 local PENDING, FULFILLED, REJECTED = 0, 1, 2
 
+local CLOSE_MT = {
+  __close = function(guard)
+    guard[1]()
+  end,
+}
+
+-- Wait-graph tracking for deadlock / re-entrant cycle detection across
+-- derived Futures, late adoption, combinators, and spawned async tasks.
+local awaitingFuture = setmetatable({}, { __mode = "k" })
+local awaitLatch = setmetatable({}, { __mode = "k" })
+local awaitCycleErr = setmetatable({}, { __mode = "k" })
+local blockedCount = 0
+
+local function hasRejectedAllInput(node, seen)
+  if type(node) ~= "table" then
+    return false
+  end
+  if node._state == REJECTED or node._hasRejected then
+    return true
+  end
+  if not node._isAll or seen[node] then
+    return false
+  end
+  seen[node] = true
+  local dep = node._waitDep
+  if dep and hasRejectedAllInput(dep, seen) then
+    return true
+  end
+  local deps = node._waitDeps
+  if deps then
+    for d in pairs(deps) do
+      if hasRejectedAllInput(d, seen) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function findCycleError(node, targetCo, visited, activeErr)
+  if type(node) == "thread" then
+    if node == targetCo then
+      return activeErr or true
+    end
+    if visited[node] then
+      return nil
+    end
+    visited[node] = true
+    local nextFut = awaitingFuture[node]
+    if nextFut then
+      return findCycleError(nextFut, targetCo, visited, activeErr)
+    end
+    return nil
+  end
+  if type(node) ~= "table" or node._state ~= PENDING or visited[node] then
+    return nil
+  end
+  if node._isAll and hasRejectedAllInput(node, {}) then
+    return nil
+  end
+  visited[node] = true
+  local err = node._waitCycleErr or activeErr
+  local dep = node._waitDep
+  if dep then
+    local found = findCycleError(dep, targetCo, visited, err)
+    if found then
+      return found
+    end
+  end
+  local deps = node._waitDeps
+  if deps then
+    for dep in pairs(deps) do
+      local found = findCycleError(dep, targetCo, visited, err)
+      if found then
+        return found
+      end
+    end
+  end
+  return nil
+end
+
+local function tryDrainDeps(node, co, visited)
+  if type(node) ~= "table" or node._state ~= PENDING or visited[node] then
+    return false
+  end
+  visited[node] = true
+  local drain = node._drainOnAwait
+  if drain and drain(co) then
+    return true
+  end
+  local dep = node._waitDep
+  if dep and tryDrainDeps(dep, co, visited) then
+    return true
+  end
+  local deps = node._waitDeps
+  if deps then
+    for d in pairs(deps) do
+      if tryDrainDeps(d, co, visited) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function collectReachableWaiters(node, visited, outWaiters)
+  if type(node) == "thread" then
+    if visited[node] then
+      return
+    end
+    visited[node] = true
+    if awaitingFuture[node] ~= nil then
+      outWaiters[#outWaiters + 1] = node
+      if #outWaiters >= blockedCount then
+        return
+      end
+      collectReachableWaiters(awaitingFuture[node], visited, outWaiters)
+    end
+    return
+  end
+  if type(node) ~= "table" or node._state ~= PENDING or visited[node] then
+    return
+  end
+  if node._isAll and hasRejectedAllInput(node, {}) then
+    return
+  end
+  visited[node] = true
+  local dep = node._waitDep
+  if dep then
+    collectReachableWaiters(dep, visited, outWaiters)
+    if #outWaiters >= blockedCount then
+      return
+    end
+  end
+  local deps = node._waitDeps
+  if deps then
+    for d in pairs(deps) do
+      collectReachableWaiters(d, visited, outWaiters)
+      if #outWaiters >= blockedCount then
+        return
+      end
+    end
+  end
+end
+
+local function incInCount(target)
+  if type(target) ~= "thread" then
+    target._inCount = (target._inCount or 0) + 1
+  end
+end
+
+local function decInCount(target)
+  if type(target) ~= "thread" then
+    local c = target._inCount
+    if c and c > 1 then
+      target._inCount = c - 1
+    else
+      target._inCount = nil
+    end
+  end
+end
+
+local function addWaitDep(node, target, cycleErr)
+  if node == nil or target == nil or node._state ~= PENDING then
+    return
+  end
+  if type(target) ~= "thread" and target._state ~= PENDING then
+    return
+  end
+  if cycleErr ~= nil then
+    node._waitCycleErr = cycleErr
+  end
+  local deps = node._waitDeps
+  if deps then
+    if deps[target] then
+      return
+    end
+    deps[target] = true
+  elseif node._waitDep == nil then
+    node._waitDep = target
+  elseif node._waitDep == target then
+    return
+  else
+    deps = { [node._waitDep] = true, [target] = true }
+    node._waitDep = nil
+    node._waitDeps = deps
+  end
+  incInCount(target)
+  if blockedCount > 0 and (type(node) == "thread" or (node._inCount or 0) > 0) then
+    local canReach = false
+    if type(target) == "thread" then
+      canReach = awaitingFuture[target] ~= nil
+    elseif target._waitDep ~= nil or target._waitDeps ~= nil then
+      canReach = true
+    end
+    if canReach then
+      local outWaiters = {}
+      collectReachableWaiters(target, {}, outWaiters)
+      for i = 1, #outWaiters do
+        local waiterCo = outWaiters[i]
+        if awaitCycleErr[waiterCo] == nil then
+          local awaitedFut = awaitingFuture[waiterCo]
+          if awaitedFut and findCycleError(awaitedFut, waiterCo, {}) then
+            awaitCycleErr[waiterCo] = true
+            local latch = awaitLatch[waiterCo]
+            if latch then
+              latch:open()
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+local function removeWaitDep(node, target)
+  if node == nil or target == nil then
+    return
+  end
+  local removed = false
+  if node._waitDep == target then
+    node._waitDep = nil
+    removed = true
+  elseif node._waitDeps and node._waitDeps[target] then
+    node._waitDeps[target] = nil
+    removed = true
+  end
+  if removed then
+    decInCount(target)
+  end
+end
+
+M.addWaitDep = addWaitDep
+M.removeWaitDep = removeWaitDep
+
 ---@class cordis.Future
 local Future = {}
 Future.__index = Future
@@ -215,7 +450,14 @@ function M.start(host, scope, fn, ...)
     started = true
     taskCo = coroutine.running()
     taskHosts[taskCo] = host
+    addWaitDep(f, taskCo)
+    local _ <close> = setmetatable({
+      function()
+        removeWaitDep(f, taskCo)
+      end,
+    }, CLOSE_MT)
     local ok, result = pcall(M.call, host, fn, table.unpack(args, 1, args.n))
+    removeWaitDep(f, taskCo)
     done = true
     if ok then
       resolve(result)
@@ -289,6 +531,20 @@ local function settle(self, state, value)
   end
   self._state = state
   self._value = value
+  local dep = self._waitDep
+  if dep then
+    self._waitDep = nil
+    decInCount(dep)
+  end
+  local deps = self._waitDeps
+  if deps then
+    self._waitDeps = nil
+    for d in pairs(deps) do
+      decInCount(d)
+    end
+  end
+  self._waitCycleErr = nil
+  self._drainOnAwait = nil
   local reactions = self._reactions
   if reactions then
     self._reactions = nil
@@ -322,6 +578,7 @@ local function resolveWith(self, value)
     self._locked = true
     self._handled = true
     value._handled = true
+    addWaitDep(self, value)
     subscribe(value, function(state, v)
       settle(self, state, v)
     end)
@@ -338,6 +595,7 @@ local function resolveWith(self, value)
       return settle(self, REJECTED, fut)
     end
     fut._handled = true
+    addWaitDep(self, fut)
     subscribe(fut, function(state, v)
       settle(self, state, v)
     end)
@@ -424,7 +682,9 @@ end
 function Future:_next(onFulfilled, onRejected)
   local f = create(self._host)
   self._handled = true
+  addWaitDep(f, self)
   subscribe(self, function(state, value)
+    removeWaitDep(f, self)
     local handler
     if state == FULFILLED then
       handler = onFulfilled
@@ -439,7 +699,15 @@ function Future:_next(onFulfilled, onRejected)
       end
       return
     end
+    local runnerCo = coroutine.running()
+    addWaitDep(f, runnerCo)
+    local _ <close> = setmetatable({
+      function()
+        removeWaitDep(f, runnerCo)
+      end,
+    }, CLOSE_MT)
     local ok, result = pcall(handler, value)
+    removeWaitDep(f, runnerCo)
     if ok then
       resolveWith(f, result)
     else
@@ -480,23 +748,46 @@ function Future:finally(onFinally)
   end
   local host = self._host
   local out = create(host)
-  self
-    :next(function(value)
-      return Future.resolve(host, onFinally()):_next(function()
-        settle(out, FULFILLED, value)
-      end, function(err)
-        settle(out, REJECTED, err)
-      end)
-    end, function(reason)
-      return Future.resolve(host, onFinally()):_next(function()
-        settle(out, REJECTED, reason)
-      end, function(err)
-        settle(out, REJECTED, err)
-      end)
-    end)
-    :_catch(function(err)
+  addWaitDep(out, self)
+  local p = self:next(function(value)
+    removeWaitDep(out, self)
+    local runnerCo = coroutine.running()
+    addWaitDep(out, runnerCo)
+    local _ <close> = setmetatable({
+      function()
+        removeWaitDep(out, runnerCo)
+      end,
+    }, CLOSE_MT)
+    local res = Future.resolve(host, onFinally())
+    removeWaitDep(out, runnerCo)
+    addWaitDep(out, res)
+    return res:_next(function()
+      settle(out, FULFILLED, value)
+    end, function(err)
       settle(out, REJECTED, err)
     end)
+  end, function(reason)
+    removeWaitDep(out, self)
+    local runnerCo = coroutine.running()
+    addWaitDep(out, runnerCo)
+    local _ <close> = setmetatable({
+      function()
+        removeWaitDep(out, runnerCo)
+      end,
+    }, CLOSE_MT)
+    local res = Future.resolve(host, onFinally())
+    removeWaitDep(out, runnerCo)
+    addWaitDep(out, res)
+    return res:_next(function()
+      settle(out, REJECTED, reason)
+    end, function(err)
+      settle(out, REJECTED, err)
+    end)
+  end)
+  addWaitDep(out, p)
+  p:_catch(function(err)
+    settle(out, REJECTED, err)
+  end)
   return out
 end
 
@@ -517,13 +808,59 @@ end
 function Future:await()
   self._handled = true
   if self._state == PENDING then
-    -- a latch the waiting task can wait on: its own host's, when known
-    local latch = (taskHosts[coroutine.running()] or self._host).latch()
-    subscribe(self, function()
-      latch:open()
-    end)
-    release()
-    latch:wait()
+    local co = coroutine.running()
+    while self._state == PENDING do
+      while self._state == PENDING and tryDrainDeps(self, co, {}) do
+      end
+      if self._state ~= PENDING then
+        break
+      end
+      local cycleErr = findCycleError(self, co, {})
+      if cycleErr then
+        error(
+          type(cycleErr) == "table" and cycleErr
+            or require("cordis.error").Error.new("cannot await a re-entrant isolate update while notifying"),
+          0
+        )
+      end
+      do
+        -- a latch the waiting task can wait on: its own host's, when known
+        local latch = (taskHosts[co] or self._host).latch()
+        local function onSettle()
+          latch:open()
+        end
+        subscribe(self, onSettle)
+        awaitingFuture[co] = self
+        awaitLatch[co] = latch
+        blockedCount = blockedCount + 1
+        incInCount(self)
+        local _ <close> = setmetatable({
+          function()
+            if awaitingFuture[co] == self then
+              awaitingFuture[co] = nil
+              awaitLatch[co] = nil
+              blockedCount = blockedCount - 1
+              decInCount(self)
+            end
+            awaitCycleErr[co] = nil
+            if self._state == PENDING and self._reactions then
+              local reactions = self._reactions
+              for i = #reactions, 1, -1 do
+                if reactions[i] == onSettle then
+                  table.remove(reactions, i)
+                  break
+                end
+              end
+              if #reactions == 0 then
+                self._reactions = nil
+              end
+            end
+          end,
+        }, CLOSE_MT)
+        release()
+        latch:wait()
+      end
+    end
   end
   if self._state == REJECTED then
     error(self._value, 0)
@@ -554,19 +891,39 @@ end
 function Future.all(host, list)
   local n = #list
   local f, resolve, reject = Future.withResolvers(host)
+  f._isAll = true
   local results, remaining = {}, n
   if n == 0 then
     resolve(results)
     return f
   end
+  local hasRejected = false
+  local pendingFuts
   for i = 1, n do
-    toFuture(host, list[i]):_next(function(v)
+    local fut = toFuture(host, list[i])
+    if fut._state == REJECTED or fut._hasRejected then
+      hasRejected = true
+      f._hasRejected = true
+    elseif not hasRejected and fut._state == PENDING then
+      pendingFuts = pendingFuts or {}
+      pendingFuts[#pendingFuts + 1] = fut
+    end
+    fut:_next(function(v)
+      removeWaitDep(f, fut)
       results[i] = v
       remaining = remaining - 1
       if remaining == 0 then
         resolve(results)
       end
-    end, reject)
+    end, function(err)
+      removeWaitDep(f, fut)
+      reject(err)
+    end)
+  end
+  if not hasRejected and pendingFuts then
+    for i = 1, #pendingFuts do
+      addWaitDep(f, pendingFuts[i])
+    end
   end
   return f
 end
@@ -587,9 +944,13 @@ function Future.allSettled(host, list)
     end
   end
   for i = 1, n do
-    toFuture(host, list[i]):_next(function(v)
+    local fut = toFuture(host, list[i])
+    addWaitDep(f, fut)
+    fut:_next(function(v)
+      removeWaitDep(f, fut)
       done(i, { status = "fulfilled", value = v })
     end, function(e)
+      removeWaitDep(f, fut)
       done(i, { status = "rejected", reason = e })
     end)
   end
@@ -672,7 +1033,15 @@ function AsyncFunction:spawn(host, ...)
       M.spawn(host, body)
     end
   spawn(function()
+    local childCo = coroutine.running()
+    addWaitDep(f, childCo)
+    local _ <close> = setmetatable({
+      function()
+        removeWaitDep(f, childCo)
+      end,
+    }, CLOSE_MT)
     local ok, result = pcall(fn, table.unpack(args, 1, args.n))
+    removeWaitDep(f, childCo)
     if ok then
       resolve(result)
     else

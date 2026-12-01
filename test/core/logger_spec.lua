@@ -219,4 +219,90 @@ describe("Logger", function()
     expect(captured).to.have.length(1)
     expect(captured[1].args[1]).to.equal(inner)
   end)
+
+  it("handles cyclic error cause chains without stack overflow", function()
+    local ctx, captured = setup()
+    local e1 = cordis.Error.new("first")
+    local e2 = cordis.Error.new("second", { cause = e1 })
+    e1.cause = e2
+    ctx.logger:error(e1)
+    expect(captured).to.have.length(2)
+    expect(captured[1].args[1]).to.equal(e2)
+    expect(captured[2].args[1]).to.equal(e1)
+
+    local selfErr = cordis.Error.new("self")
+    selfErr.cause = selfErr
+    ctx.logger:error(selfErr)
+    expect(captured).to.have.length(3)
+    expect(captured[3].args[1]).to.equal(selfErr)
+  end)
+
+  it("handles cyclic AggregateError chains without stack overflow", function()
+    local ctx, captured = setup()
+    local leaf = cordis.Error.new("leaf")
+    local agg1 = cordis.AggregateError.new({ leaf }, "agg1")
+    local agg2 = cordis.AggregateError.new({ agg1 }, "agg2")
+    agg1.errors[#agg1.errors + 1] = agg2
+    ctx.logger:warn(agg1)
+    expect(captured).to.have.length(1)
+    expect(captured[1].args[1]).to.equal(leaf)
+  end)
+
+  it("preserves duplicate acyclic shared errors, shared causes, and nested aggregates", function()
+    local ctx, captured = setup()
+    local shared = cordis.Error.new("shared")
+    ctx.logger:warn(cordis.AggregateError.new({ shared, shared }, "dup"))
+    expect(captured).to.have.length(2)
+    expect(captured[1].args[1]).to.equal(shared)
+    expect(captured[2].args[1]).to.equal(shared)
+
+    local e1 = cordis.Error.new("e1", { cause = shared })
+    local e2 = cordis.Error.new("e2", { cause = shared })
+    ctx.logger:warn(cordis.AggregateError.new({ e1, e2 }, "shared cause"))
+    expect(captured).to.have.length(6)
+    expect(captured[3].args[1]).to.equal(shared)
+    expect(captured[4].args[1]).to.equal(e1)
+    expect(captured[5].args[1]).to.equal(shared)
+    expect(captured[6].args[1]).to.equal(e2)
+
+    local innerAgg = cordis.AggregateError.new({ shared }, "inner")
+    ctx.logger:warn(cordis.AggregateError.new({ innerAgg, innerAgg }, "nested"))
+    expect(captured).to.have.length(8)
+    expect(captured[7].args[1]).to.equal(shared)
+    expect(captured[8].args[1]).to.equal(shared)
+  end)
+
+  it("degrades gracefully on circular tables in Logger.format()", function()
+    local t = { name = "loop" }
+    t.self = t
+    local formatted = cordis.Logger.format({}, { name = "test", args = { "data=%o", t } })
+    expect(type(formatted)).to.equal("string")
+    expect(formatted:find("loop", 1, true)).to.be.ok()
+    expect(formatted:find("Circular", 1, true)).to.be.ok()
+
+    local trailing = cordis.Logger.format({}, { name = "test", args = { "prefix", t } })
+    expect(type(trailing)).to.equal("string")
+    expect(trailing:find("prefix", 1, true)).to.be.ok()
+    expect(trailing:find("Circular", 1, true)).to.be.ok()
+  end)
+
+  it("degrades gracefully when a custom formatter throws in Logger.format()", function()
+    local exporter = {
+      formatters = {
+        x = function()
+          error("bad custom")
+        end,
+        o = function()
+          error("bad o")
+        end,
+      },
+    }
+    local s1 = cordis.Logger.format(exporter, { name = "test", args = { "val=%x", 123 } })
+    expect(type(s1)).to.equal("string")
+    expect(s1:find("123", 1, true)).to.be.ok()
+
+    local s2 = cordis.Logger.format(exporter, { name = "test", args = { "prefix", { a = 1 } } })
+    expect(type(s2)).to.equal("string")
+    expect(s2:find("prefix", 1, true)).to.be.ok()
+  end)
 end)
