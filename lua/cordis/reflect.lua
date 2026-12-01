@@ -873,9 +873,11 @@ end
 local ReflectService = class("ReflectService")
 M.ReflectService = ReflectService
 
+local TRACEABLE_HANDLER = trace._TRACEABLE_HANDLER
+
 local function unwrapReflect(self)
   local s = protoState[self]
-  if s and s.handler then
+  if s and rawequal(s.handler, TRACEABLE_HANDLER) then
     local raw = s.target
     if rawequal(getmetatable(raw), ReflectService) then
       local tc = s.context
@@ -1097,7 +1099,7 @@ function ReflectService:provide(name, value, check)
           end)
       end))
       if ctx.fiber.state == state().ACTIVE then
-        if getmetatable(raw) == ReflectService and rawget(raw, "notify") == nil then
+        if rawequal(getmetatable(raw), ReflectService) and rawget(raw, "notify") == nil then
           notifyWith(raw, ctx, { name })
         else
           this:notify({ name })
@@ -1139,7 +1141,7 @@ function ReflectService:mixin(source, mixins)
   local raw, ctx = unwrapReflect(self)
   local this = self
   local Iter = require("cordis.fiber")
-  local directAccessor = getmetatable(raw) == ReflectService and rawget(raw, "accessor") == nil
+  local directAccessor = rawequal(getmetatable(raw), ReflectService) and rawget(raw, "accessor") == nil
   return ctx.fiber:effect(
     Iter.iter(function(yield)
       local entries = {}

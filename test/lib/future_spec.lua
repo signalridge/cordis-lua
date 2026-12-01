@@ -298,4 +298,29 @@ describe("Future regressions", function()
     F.addWaitDep(gate, f)
     expect(f).to.reject("cannot await")
   end)
+
+  it("preserves wait-dep tracking when a reaction resolves to an eager __future thenable", function()
+    local sched = require("cordis.host.coroutine").new({ eager = true })
+    local ok, err = sched.drive(function()
+      local host = sched.host
+      F.enter(host)
+      local gate = Future.withResolvers(host)
+      local outer
+      local thenable = setmetatable({}, {
+        __future = function()
+          local innerFut = F.async(function()
+            return gate:await()
+          end)()
+          F.addWaitDep(gate, outer)
+          return innerFut
+        end,
+      })
+      outer = Future.resolve(host, nil):next(function()
+        return thenable
+      end)
+      outer:await()
+    end)
+    expect(ok).to.equal(false)
+    expect(tostring(err):find("cannot await", 1, true) ~= nil).to.equal(true)
+  end)
 end)

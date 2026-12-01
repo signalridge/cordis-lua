@@ -541,7 +541,7 @@ local TRACEABLE_HANDLER = {
     if prop == CALLER then
       return tc.defSite
     end
-    if prop == tc.tracker.property then
+    if prop == tracker.property then
       return tc.useSite
     end
     return get(target, prop, receiver)
@@ -596,6 +596,8 @@ function buildTraceable(ctx, value, tracker)
   tc.proxy = proxy
   return proxy
 end
+
+M._TRACEABLE_HANDLER = TRACEABLE_HANDLER
 
 -- composeError / buildOuterStack (`:236-298`): best-effort long tracebacks
 

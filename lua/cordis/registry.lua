@@ -181,19 +181,20 @@ RegistryService.__get.size = function(self)
 end
 
 local protoState = proto._state
+local TRACEABLE_HANDLER = trace._TRACEABLE_HANDLER
 local getmetatable = getmetatable
 local rawget = rawget
 
 local function unwrapRegistry(self)
   local s = protoState[self]
-  if s and s.handler then
+  if s and rawequal(s.handler, TRACEABLE_HANDLER) then
     local raw = s.target
-    if getmetatable(raw) == RegistryService then
+    if rawequal(getmetatable(raw), RegistryService) then
       local tc = s.context
       local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
       return raw, ctx
     end
-  elseif getmetatable(self) == RegistryService then
+  elseif rawequal(getmetatable(self), RegistryService) then
     return self, rawget(self, "ctx")
   end
   return self, self.ctx
@@ -219,7 +220,7 @@ end
 
 function RegistryService:_forward(component)
   local raw = unwrapRegistry(self)
-  local directResolve = getmetatable(raw) == RegistryService and rawget(raw, "resolve") == nil
+  local directResolve = rawequal(getmetatable(raw), RegistryService) and rawget(raw, "resolve") == nil
   local key = directResolve and RegistryService.resolve(raw, component) or raw:resolve(component)
   local aliases = raw._aliases
   while key do
@@ -419,7 +420,7 @@ end
 function RegistryService:inject(inject, callback)
   local raw = unwrapRegistry(self)
   local opts = { inject = inject, apply = callback }
-  if getmetatable(raw) == RegistryService and rawget(raw, "use") == nil then
+  if rawequal(getmetatable(raw), RegistryService) and rawget(raw, "use") == nil then
     return RegistryService.use(self, opts)
   end
   return self:use(opts)
@@ -442,7 +443,7 @@ end
 function RegistryService:plugin(component, config, options)
   local raw = unwrapRegistry(self)
   local opts = normalizeUseOptions(options)
-  if getmetatable(raw) == RegistryService and rawget(raw, "use") == nil then
+  if rawequal(getmetatable(raw), RegistryService) and rawget(raw, "use") == nil then
     return RegistryService.use(self, component, config, opts)
   end
   return self:use(component, config, opts)

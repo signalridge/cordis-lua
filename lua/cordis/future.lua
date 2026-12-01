@@ -361,17 +361,16 @@ local waitGuardPool = {}
 local WAIT_DEP_GUARD_MT = {
   __close = function(guard)
     local f, co = guard[1], guard[2]
-    if f ~= nil then
-      guard[1], guard[2] = nil, nil
-      removeWaitDep(f, co)
-      if #waitGuardPool < 32 then
-        waitGuardPool[#waitGuardPool + 1] = guard
-      end
+    guard[1], guard[2] = nil, nil
+    removeWaitDep(f, co)
+    if #waitGuardPool < 32 then
+      waitGuardPool[#waitGuardPool + 1] = guard
     end
   end,
 }
 
 local function acquireWaitGuard(f, co)
+  addWaitDep(f, co)
   local n = #waitGuardPool
   local guard
   if n > 0 then
@@ -382,15 +381,6 @@ local function acquireWaitGuard(f, co)
   end
   guard[1], guard[2] = f, co
   return guard
-end
-
-local function releaseWaitGuard(guard)
-  if guard[1] ~= nil then
-    guard[1], guard[2] = nil, nil
-    if #waitGuardPool < 32 then
-      waitGuardPool[#waitGuardPool + 1] = guard
-    end
-  end
 end
 
 ---@class cordis.Future
@@ -641,11 +631,11 @@ local function startTask(host, scope, callFn, fn, ...)
     started = true
     taskCo = coroutine.running()
     taskHosts[taskCo] = host
-    addWaitDep(f, taskCo)
-    local guard <close> = acquireWaitGuard(f, taskCo)
-    local ok, result = pcall(callFn, host, fn, table.unpack(args, 1, args.n))
-    releaseWaitGuard(guard)
-    removeWaitDep(f, taskCo)
+    local ok, result
+    do
+      local _ <close> = acquireWaitGuard(f, taskCo)
+      ok, result = pcall(callFn, host, fn, table.unpack(args, 1, args.n))
+    end
     done = true
     if ok then
       resolve(result)
@@ -936,16 +926,15 @@ function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value
     return
   end
   local runnerCo = coroutine.running()
-  addWaitDep(f, runnerCo)
-  local guard <close> = acquireWaitGuard(f, runnerCo)
   local ok, result
-  if scope then
-    ok, result = pcall(M.run, f._host, scope, handler, value)
-  else
-    ok, result = pcall(handler, value)
+  do
+    local _ <close> = acquireWaitGuard(f, runnerCo)
+    if scope then
+      ok, result = pcall(M.run, f._host, scope, handler, value)
+    else
+      ok, result = pcall(handler, value)
+    end
   end
-  releaseWaitGuard(guard)
-  removeWaitDep(f, runnerCo)
   if ok then
     resolveWith(f, result)
   else
@@ -1001,11 +990,11 @@ function Future:finally(onFinally)
   local p = self:next(function(value)
     removeWaitDep(out, self)
     local runnerCo = coroutine.running()
-    addWaitDep(out, runnerCo)
-    local guard <close> = acquireWaitGuard(out, runnerCo)
-    local res = Future.resolve(host, onFinally())
-    releaseWaitGuard(guard)
-    removeWaitDep(out, runnerCo)
+    local res
+    do
+      local _ <close> = acquireWaitGuard(out, runnerCo)
+      res = Future.resolve(host, onFinally())
+    end
     addWaitDep(out, res)
     return res:_next(function()
       settle(out, FULFILLED, value)
@@ -1015,11 +1004,11 @@ function Future:finally(onFinally)
   end, function(reason)
     removeWaitDep(out, self)
     local runnerCo = coroutine.running()
-    addWaitDep(out, runnerCo)
-    local guard <close> = acquireWaitGuard(out, runnerCo)
-    local res = Future.resolve(host, onFinally())
-    releaseWaitGuard(guard)
-    removeWaitDep(out, runnerCo)
+    local res
+    do
+      local _ <close> = acquireWaitGuard(out, runnerCo)
+      res = Future.resolve(host, onFinally())
+    end
     addWaitDep(out, res)
     return res:_next(function()
       settle(out, REJECTED, reason)
@@ -1280,11 +1269,11 @@ function AsyncFunction:spawn(host, ...)
   local f, resolve, reject = Future.withResolvers(host)
   M.spawn(host, function()
     local childCo = coroutine.running()
-    addWaitDep(f, childCo)
-    local guard <close> = acquireWaitGuard(f, childCo)
-    local ok, result = pcall(fn, table.unpack(args, 1, args.n))
-    releaseWaitGuard(guard)
-    removeWaitDep(f, childCo)
+    local ok, result
+    do
+      local _ <close> = acquireWaitGuard(f, childCo)
+      ok, result = pcall(fn, table.unpack(args, 1, args.n))
+    end
     if ok then
       resolve(result)
     else

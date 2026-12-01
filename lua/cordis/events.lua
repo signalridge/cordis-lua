@@ -18,6 +18,7 @@ local NULL = symbols.null
 local FILTER = S.filter
 local protoGetWatched = proto._getWatched
 local protoState = proto._state
+local TRACEABLE_HANDLER = require("cordis.trace")._TRACEABLE_HANDLER
 local rawget = rawget
 local rawequal = rawequal
 
@@ -34,7 +35,7 @@ M.EventsService = EventsService
 
 local function unwrapEvents(self)
   local s = protoState[self]
-  if s and s.handler then
+  if s and rawequal(s.handler, TRACEABLE_HANDLER) then
     local raw = s.target
     if rawequal(getmetatable(raw), EventsService) then
       local tc = s.context
@@ -158,7 +159,7 @@ local function resolveInternal(self, raw, mode, ...)
       list[i] = rest[i]
     end
     list.n = rest.n
-    if getmetatable(raw) == EventsService and rawget(raw, "emit") == nil then
+    if rawequal(getmetatable(raw), EventsService) and rawget(raw, "emit") == nil then
       EventsService.emit(self, "internal/dispatch", mode, name, list, thisArg)
     else
       self:emit("internal/dispatch", mode, name, list, thisArg)
@@ -173,7 +174,7 @@ local function resolveInternal(self, raw, mode, ...)
   if not filter then
     hooks = getSnapshot(raw, name, bucket)
   else
-    hooks = filterHooks(self, name, bucket, filter, thisArg)
+    hooks = filterHooks(raw, name, bucket, filter, thisArg)
   end
   return thisArg, hooks, name, rest
 end
@@ -445,7 +446,7 @@ local function bailWithThis(raw, ctx, thisArg, name, ...)
   if not filter then
     hooks = getSnapshot(raw, name, bucket)
   else
-    hooks = filterHooks(self, name, bucket, filter, thisArg)
+    hooks = filterHooks(raw, name, bucket, filter, thisArg)
   end
   local host = ctx.host
   for i = 1, #hooks do
@@ -611,7 +612,7 @@ function EventsService:on(name, listener, options)
       end
     end
     local result
-    if getmetatable(raw) == EventsService and rawget(raw, "bail") == nil then
+    if rawequal(getmetatable(raw), EventsService) and rawget(raw, "bail") == nil then
       result = EventsService.bail(self, ctx, "internal/listener", name, special, options)
     else
       result = self:bail(ctx, "internal/listener", name, special, options)
@@ -629,7 +630,7 @@ function EventsService:on(name, listener, options)
   else
     lbl = "ctx.on(" .. tostring(name) .. ")"
   end
-  if rawequal(raw, self) or rawequal(getmetatable(raw), EventsService) then
+  if rawequal(getmetatable(raw), EventsService) and rawget(raw, "register") == nil then
     return registerInternal(raw, ctx, lbl, name, listener, options)
   end
   return self:register(lbl, name, listener, options)
@@ -644,7 +645,7 @@ function EventsService:once(name, listener, options)
     dispose()
     return future.runSync(host, scope, listener, ...)
   end
-  if getmetatable(raw) == EventsService and rawget(raw, "on") == nil then
+  if rawequal(getmetatable(raw), EventsService) and rawget(raw, "on") == nil then
     dispose = EventsService.on(self, name, wrapper, options)
   else
     dispose = self:on(name, wrapper, options)

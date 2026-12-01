@@ -420,17 +420,18 @@ local LoggerService = class("LoggerService")
 M.LoggerService = LoggerService
 
 local protoState = proto._state
+local TRACEABLE_HANDLER = trace._TRACEABLE_HANDLER
 
 local function unwrapLogger(self)
   local s = protoState[self]
-  if s and s.handler then
+  if s and rawequal(s.handler, TRACEABLE_HANDLER) then
     local raw = s.target
-    if getmetatable(raw) == LoggerService then
+    if rawequal(getmetatable(raw), LoggerService) then
       local tc = s.context
       local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
       return raw, ctx
     end
-  elseif getmetatable(self) == LoggerService then
+  elseif rawequal(getmetatable(self), LoggerService) then
     return self, rawget(self, "ctx")
   end
   return self, self.ctx
@@ -505,7 +506,7 @@ LoggerService[S.invoke] = function(self, name)
     name = name,
     level = config.level,
     meta = { fiber = weakRef(fiber) },
-  }, getmetatable(raw) == LoggerService and raw or self)
+  }, rawequal(getmetatable(raw), LoggerService) and raw or self)
 end
 
 for _, type_ in ipairs({ "error", "info", "warn", "debug" }) do

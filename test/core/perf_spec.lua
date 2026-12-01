@@ -1780,6 +1780,78 @@ describe("cordis hot-path storage and dispatch invariants", function()
     expect(root.events:once("b/override", function() end)).to.equal("override-on")
     rawset(rawEvents, "on", origOn)
 
+    local origReg = rawget(rawEvents, "register")
+    rawset(rawEvents, "register", function()
+      return "override-register"
+    end)
+    expect(root.events:on("b/override-reg", function() end)).to.equal("override-register")
+    rawset(rawEvents, "register", origReg)
+
+    local rawReflect = root.reflect[cordis.symbols.original]
+    local origNotify = rawget(rawReflect, "notify")
+    rawset(rawReflect, "notify", function()
+      return "override-notify"
+    end)
+    expect(root.reflect:notify({ "x" })).to.equal("override-notify")
+    rawset(rawReflect, "notify", origNotify)
+
+    local origAccessor = getmetatable(rawReflect).accessor
+    local accCalls = 0
+    rawset(rawReflect, "accessor", function(s, name, opts)
+      accCalls = accCalls + 1
+      return origAccessor(s, name, opts)
+    end)
+    local dispMix = root:mixin("events", { emit = "mixEmitOverride" })
+    expect(accCalls).to.equal(1)
+    dispMix()
+    rawset(rawReflect, "accessor", nil)
+
+    local rawRegistry = root.registry[cordis.symbols.original]
+    local origUse = rawget(rawRegistry, "use")
+    rawset(rawRegistry, "use", function()
+      return "override-use"
+    end)
+    expect(root.registry:inject({}, function() end)).to.equal("override-use")
+    rawset(rawRegistry, "use", origUse)
+
+    -- useSite intercept & isolate propagation across unwrapped LoggerService, ReflectService, and RegistryService
+    local exportedNames = {}
+    local isoSym = cordis.symbol("iso-provide")
+    local isoChild = root:isolate("isoSvc", isoSym):intercept("logger", { name = "custom-log" })
+    local expDispose = isoChild.logger:exporter({
+      export = function(msg)
+        exportedNames[#exportedNames + 1] = msg.name .. ":" .. tostring(msg.args[1])
+      end,
+    })
+    isoChild.logger(""):info("hello")
+    isoChild.logger:info("shorthand")
+    local provDispose = isoChild.reflect:provide("isoSvc", { v = 7 })
+    expect(root.reflect:get("isoSvc")).to.equal(nil)
+    expect(isoChild.reflect:get("isoSvc").v).to.equal(7)
+    local repTarget = function() end
+    local repNext = function() end
+    local repFiber = cordis.await(isoChild.registry:use(repTarget))
+    isoChild.registry:replace(repTarget, repNext)
+    cordis.await(repFiber:await())
+    expect(repFiber.runtime.callback).to.equal(repNext)
+    provDispose()
+    expDispose()
+    expect(exportedNames).to.deep.equal({ ":hello", "custom-log:shorthand" })
+
+    -- Non-traceable proxy wrappers around built-in services are not unwrapped
+    local proxyEventsOn = trace.withProps(rawEvents, {
+      on = function()
+        return "proxied-on"
+      end,
+    })
+    local proxyEventsReg = trace.withProps(rawEvents, {
+      register = function()
+        return "proxied-register"
+      end,
+    })
+    expect(proxyEventsOn:once("b/proxied", function() end)).to.equal("proxied-on")
+    expect(proxyEventsReg:on("b/proxied", function() end)).to.equal("proxied-register")
+
     expect(seen).to.deep.equal({ "on:go", "on:stop", "once:1" })
     cordis.await(f:dispose())
   end)

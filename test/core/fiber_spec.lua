@@ -765,4 +765,69 @@ describe("Fiber.Options", function()
     end).to.throw("cannot update config on root fiber")
     expect(cordis.resolveConfig(nil, { foo = 1 })).to.deep.equal({ foo = 1 })
   end)
+
+  it("runs options.config before schema validation on unloaded PENDING and FAILED fibers", function()
+    local Config = {
+      ["~standard"] = {
+        version = 1,
+        vendor = "test",
+        validate = function(value)
+          if value and type(value.n) == "number" and value.n > 0 then
+            return { value = value }
+          end
+          return { issues = { { message = "n must be positive" } } }
+        end,
+      },
+    }
+    local root = U.root()
+    root.logger.error = spy.fn()
+    local seen = {}
+    local commit = spy.fn()
+
+    local pending = root:use({
+      inject = { "never" },
+      Config = Config,
+      apply = function() end,
+    }, { raw = 1 }, {
+      config = function(_, cfg, resolve)
+        return resolve({ n = cfg.raw * 2 })
+      end,
+      commit = commit,
+    })
+    U.sleep(0)
+    expect(pending.state).to.equal(FiberState.PENDING)
+    expect(function()
+      pending:update({ raw = -1 })
+    end).to.throw("n must be positive")
+    expect(commit.calls).to.have.length(0)
+    cordis.await(pending:update({ raw = 3 }))
+    expect(commit.calls).to.have.length(1)
+    expect(pending.config).to.deep.equal({ raw = 3 })
+
+    local fail = true
+    local failed = root:use({
+      Config = Config,
+      apply = function(_, cfg)
+        seen[#seen + 1] = cfg.n
+        if fail then
+          error(cordis.Error.new("boom"))
+        end
+      end,
+    }, { raw = 1 }, {
+      config = function(_, cfg, resolve)
+        return resolve({ n = cfg.raw * 2 })
+      end,
+      commit = commit,
+    })
+    expect(failed:await()).to.reject("boom")
+    expect(failed.state).to.equal(FiberState.FAILED)
+    expect(function()
+      failed:update({ raw = 0 })
+    end).to.throw("n must be positive")
+    expect(commit.calls).to.have.length(1)
+    fail = false
+    cordis.await(failed:update({ raw = 5 }))
+    expect(failed.state).to.equal(FiberState.ACTIVE)
+    expect(seen).to.deep.equal({ 2, 10 })
+  end)
 end)

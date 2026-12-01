@@ -269,4 +269,46 @@ describe("Association", function()
       expect(proxy.beta).to.equal(nil)
     end))
   end)
+
+  it("invalidates cached shadows and shadow methods when tracker.property or tracker.noShadow mutates", function()
+    local root = U.root()
+    local c1 = root:extend({ tag = "c1" })
+    local c2 = root:extend({ tag = "c2" })
+    local tracker = { property = "ctx" }
+    local target = {
+      [Service.tracker] = tracker,
+      ctx = c1,
+      alt = c2,
+      probe = function(self)
+        return self[cordis.symbols.caller], self.ctx and self.ctx[cordis.symbols.shadow]
+      end,
+    }
+
+    cordis.await(root:inject({}, function(ctx)
+      local proxy = ctx.reflect:trace(target)
+      -- Warm shadow method cache under property="ctx", noShadow=nil
+      local caller1, shadow1 = proxy:probe()
+      expect(caller1).to.equal(ctx)
+      expect(shadow1).to.equal(c1)
+      expect(proxy.ctx).to.equal(ctx)
+
+      -- Mutate tracker.property to "alt"
+      tracker.property = "alt"
+      expect(proxy.alt).to.equal(ctx)
+      target.probe = function(self)
+        return self[cordis.symbols.caller], self.alt and self.alt[cordis.symbols.shadow], rawequal(self, proxy)
+      end
+      local caller2, shadow2, isSelf2 = proxy:probe()
+      expect(caller2).to.equal(ctx)
+      expect(shadow2).to.equal(c2)
+      expect(isSelf2).to.equal(false)
+
+      -- Mutate tracker.noShadow to true
+      tracker.noShadow = true
+      local caller3, shadow3, isSelf3 = proxy:probe()
+      expect(caller3).to.equal(ctx)
+      expect(shadow3).to.equal(nil)
+      expect(isSelf3).to.equal(true)
+    end))
+  end)
 end)

@@ -1015,4 +1015,55 @@ describe("loader P1 lifecycle fixes: #8, #12", function()
       expect(root.registry.size >= 0).to.equal(true)
     end
   )
+
+  it("evaluates Lua expressions against Config schema when updating a FAILED loader entry", function()
+    local root, loader = T.setup()
+    root.logger.error = require("kit.spy").fn()
+    local fail = true
+    local seen = {}
+    local Config = {
+      ["~standard"] = {
+        version = 1,
+        vendor = "test",
+        validate = function(value)
+          if value and type(value.value) == "number" and value.value > 0 then
+            return { value = value }
+          end
+          return { issues = { { message = "value must be a positive number" } } }
+        end,
+      },
+    }
+
+    loader:mock("provider", function(ctx)
+      ctx:provide("foo", { value = 42, bad = -1 })
+    end)
+    local consumer = loader:mock("consumer", function(_, cfg)
+      seen[#seen + 1] = cfg.value
+      if fail then
+        error(cordis.Error.new("boom"))
+      end
+    end)
+    consumer.Config = Config
+
+    loader
+      :read({
+        { id = "1", name = "consumer", inject = { "foo" }, config = { value = expr("foo.value") } },
+        { id = "2", name = "provider" },
+      })
+      :await()
+    loader:await():await()
+    expect(loader:expectFiber("1").state).to.equal(FiberState.FAILED)
+
+    -- Invalid evaluated expression is rejected before modifying fiber.config
+    expect(loader:update("1", { config = { value = expr("foo.bad") } })).to.reject("value must be a positive number")
+    expect(loader:expectFiber("1").state).to.equal(FiberState.FAILED)
+    expect(loader:expectFiber("1").config).to.deep.equal({ value = expr("foo.value") })
+
+    -- Valid evaluated expression passes schema validation and recovers
+    fail = false
+    loader:update("1", { config = { value = expr("foo.value") } }):await()
+    loader:await():await()
+    expect(loader:expectFiber("1").state).to.equal(FiberState.ACTIVE)
+    expect(seen).to.deep.equal({ 42, 42 })
+  end)
 end)
