@@ -28,7 +28,7 @@ function M.symbolFor(key)
 end
 
 function M.isSymbol(x)
-  return getmetatable(x) == Symbol
+  return rawequal(getmetatable(x), Symbol)
 end
 
 local S = M.symbolFor
@@ -69,7 +69,7 @@ M.null = setmetatable({}, {
 })
 
 function M.isNullable(v)
-  return v == nil or v == M.null
+  return v == nil or rawequal(v, M.null)
 end
 
 return M

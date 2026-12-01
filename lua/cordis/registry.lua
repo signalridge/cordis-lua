@@ -46,7 +46,7 @@ end
 ---in declaration order (a plain-table dict is ordered by key).
 function Inject.resolve(inject, result)
   result = result or proto.create(nil)
-  if not inject or inject == symbols.null then
+  if not inject or rawequal(inject, symbols.null) then
     return result
   end
   if isSequence(inject) then
@@ -254,7 +254,7 @@ function RegistryService:replace(oldComponent, newComponent)
   if #fibers == 0 then
     -- `next` is an implementation of its own again
     self._aliases[key] = nil
-    if oldKey ~= key then
+    if not rawequal(oldKey, key) then
       self._internal:delete(oldKey)
       self._aliases[oldKey] = newComponent
     end
@@ -298,7 +298,7 @@ function RegistryService:replace(oldComponent, newComponent)
 
   -- `next` is an implementation of its own again
   self._aliases[key] = nil
-  if oldKey ~= key then
+  if not rawequal(oldKey, key) then
     self._internal:delete(oldKey)
     self._aliases[oldKey] = newComponent
   end
@@ -339,7 +339,7 @@ function RegistryService:replace(oldComponent, newComponent)
   end
   if errs then
     if #errs == 1 then
-      if errs[1] == symbols.null then
+      if rawequal(errs[1], symbols.null) then
         error(nil, 0)
       end
       error(errs[1], 0)
@@ -358,12 +358,12 @@ local function unwrapRegistry(self)
   local s = protoState[self]
   if s and s.handler then
     local raw = s.target
-    if getmetatable(raw) == RegistryService then
+    if rawequal(getmetatable(raw), RegistryService) then
       local tc = s.context
       local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
       return raw, ctx
     end
-  elseif getmetatable(self) == RegistryService then
+  elseif rawequal(getmetatable(self), RegistryService) then
     return self, rawget(self, "ctx")
   end
   return self, self.ctx
@@ -421,9 +421,23 @@ function RegistryService:use(component, config, options)
   end
   ctx.fiber:assertActive()
 
-  local runtime = raw._internal:get(callback) or raw:_create(callback, target)
+  local runtime = raw._internal:get(callback)
+  local created = false
+  if not runtime then
+    runtime = raw:_create(callback, target)
+    created = true
+  end
   local Fiber = require("cordis.fiber").Fiber
-  return Fiber.new(ctx, config, Inject.resolve(proto.get(target, "inject", target)), runtime, opts)
+  local ok, result = pcall(function()
+    return Fiber.new(ctx, config, Inject.resolve(proto.get(target, "inject", target)), runtime, opts)
+  end)
+  if not ok then
+    if created and runtime.fibers:length() == 0 and rawequal(raw._internal:get(callback), runtime) then
+      raw:_unregister(runtime)
+    end
+    error(result, 0)
+  end
+  return result
 end
 
 return M

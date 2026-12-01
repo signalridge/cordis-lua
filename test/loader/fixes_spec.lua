@@ -209,6 +209,175 @@ describe("loader release fixes", function()
       expect(proto.getOwn(target, "x")).to.equal(42)
     end
   )
+
+  -- #20: guard malformed config rows on group disposal & cross-tree move/enumeration
+  it("disposes valid entries and enumerates cross-tree members cleanly despite rejected malformed rows", function()
+    local root, loader = T.setup()
+    root.logger.error = function() end
+    local stopped = 0
+    loader:mock("plug", function()
+      return function()
+        stopped = stopped + 1
+      end
+    end)
+
+    -- 1. Group disposal (stop) with non-table and invalid-id rejected rows
+    loader.root
+      :update({
+        true,
+        123,
+        { id = {}, name = "plug" },
+        { name = 42 },
+        { id = "good1", name = "plug" },
+      })
+      :await()
+    loader:await():await()
+    expect(loader.store.good1 ~= nil).to.equal(true)
+    cordis.await(root:close())
+    expect(stopped).to.equal(1)
+
+    -- 2. Cross-tree move of a group containing rejected malformed rows
+    local root2, loader2 = T.setup()
+    root2.logger.error = function() end
+    loader2:mock("plug", function() end)
+    local SubTree = cordis.class("FixesSubTree", L.EntryTree)
+    SubTree.inject = { "loader" }
+    function SubTree:commit() end
+    function SubTree:import(name)
+      if name == "@cordisjs/group" then
+        return cordis.Future.resolve(self.ctx.host, L.Group)
+      end
+      return loader2:import(name)
+    end
+    SubTree[cordis.symbols.init] = function(self)
+      return self.root:update({ { id = "g", name = "@cordisjs/group", group = true, config = {} } })
+    end
+    loader2.modules["subtree"] = SubTree
+
+    loader2.root
+      :update({
+        { id = "sub", name = "subtree" },
+        { id = "grp", name = "@cordisjs/group", group = true, config = {} },
+      })
+      :await()
+    loader2:await():await()
+    local subtree = loader2.store.sub.subtree
+    loader2.store.grp.subgroup
+      :update({
+        false,
+        "bad-row",
+        { id = {}, name = "plug" },
+        { id = "child", name = "plug" },
+      })
+      :await()
+    loader2:await():await()
+
+    loader2:update("grp", { config = { { id = "child", name = "plug" } } }, "sub:g"):await()
+    loader2:await():await()
+    expect(subtree.store.grp ~= nil).to.equal(true)
+    expect(subtree.store.child ~= nil).to.equal(true)
+    expect(loader2.store.grp).to.equal(nil)
+    expect(loader2.store.child).to.equal(nil)
+    cordis.await(root2:close())
+  end)
+
+  -- #21: validate target index before unlinking on move
+  it("preserves original entry placement when move position is invalid", function()
+    local _, loader = T.setup()
+    loader:mock("plug", function() end)
+    local a = loader:create({ id = "a", name = "plug" }):await()
+    local b = loader:create({ id = "b", name = "plug" }):await()
+    local dst = loader:create({ id = "dst", name = "@cordisjs/group", group = true, config = {} }):await()
+
+    for _, badPos in ipairs({ 1.5, 0 / 0, "2", {} }) do
+      expect(loader:update(a, {}, dst, badPos)).to.reject("position must be an integer")
+      expect(loader.store[a].parent).to.equal(loader.root)
+      expect(loader.root.data[1].id).to.equal(a)
+      expect(loader.root.data[2].id).to.equal(b)
+      expect(loader.store[dst].subgroup.data).to.deep.equal({})
+    end
+
+    local rawOpts = { name = "plug" }
+    expect(loader:create(rawOpts, dst, 1.5)).to.reject("position must be an integer")
+    expect(rawOpts.id).to.equal(nil)
+    expect(loader.store[dst].subgroup.data).to.deep.equal({})
+  end)
+
+  -- #24: prevent obsolete replaced groups from accepting new entries
+  it("rejects entries targeting obsolete replaced groups while allowing temporarily rebuilding groups", function()
+    local root, loader = T.setup()
+    loader:mock("plug", function() end)
+    loader:mock("plain", function() end)
+
+    -- 1. Replacing a group with an ordinary component via loader:update
+    local g1 = loader:create({ id = "g1", name = "@cordisjs/group", group = true, config = {} }):await()
+    local oldGroup1 = loader.store[g1].subgroup
+    loader:update(g1, { name = "plain", group = cordis.null }):await()
+    loader:await():await()
+
+    expect(loader:create({ id = "orphan1", name = "plug" }, g1)).to.reject("not a group")
+    expect(loader.store.orphan1).to.equal(nil)
+    expect(#oldGroup1.data).to.equal(0)
+
+    local existing = loader:create({ id = "existing", name = "plug" }):await()
+    expect(loader:update(existing, {}, g1)).to.reject("not a group")
+    expect(loader.store[existing].parent).to.equal(loader.root)
+
+    expect(oldGroup1:create({ id = "orphan2", name = "plug" })).to.reject("disposed group")
+    expect(loader.store.orphan2).to.equal(nil)
+    expect(oldGroup1:update({ { id = "orphan3", name = "plug" } })).to.reject("disposed group")
+
+    -- 2. Replacing Group with a plain component directly via registry:replace
+    local g2 = loader:create({ id = "g2", name = "@cordisjs/group", group = true, config = {} }):await()
+    local oldGroup2 = loader.store[g2].subgroup
+    local PlainComp = function() end
+    root.registry:replace(L.Group, PlainComp)
+    loader:await():await()
+    expect(loader:create({ id = "orphan4", name = "plug" }, g2)).to.reject("not a group")
+    expect(loader.store.orphan4).to.equal(nil)
+    expect(oldGroup2:create({ id = "orphan5", name = "plug" })).to.reject("disposed group")
+    root.registry:replace(PlainComp, L.Group)
+
+    -- 3. Group replaced by a new Group instance: oldGroup reference is obsolete
+    local g3 = loader:create({ id = "g3", name = "@cordisjs/group", group = true, config = {} }):await()
+    local oldGroup3 = loader.store[g3].subgroup
+    loader:update(g3, { inject = { "missingSvc" } }):await()
+    -- Temporarily rebuilding group still rejects create (inactive fiber) without stranding store/data
+    expect(loader:create({ id = "orphan6", name = "plug" }, g3)).to.reject("disposed group")
+    expect(loader.store.orphan6).to.equal(nil)
+    expect(oldGroup3:create({ id = "orphan7", name = "plug" })).to.reject("disposed group")
+    -- Transferring an existing entry into a temporarily rebuilding group still succeeds
+    loader:update(existing, {}, g3):await()
+    expect(loader.store[existing].parent).to.equal(oldGroup3)
+    -- Complete rebuild by providing missingSvc -> new Group takes over; oldGroup3 stays obsolete
+    root:provide("missingSvc", {})
+    loader:await():await()
+    expect(loader.store[g3].subgroup ~= oldGroup3).to.equal(true)
+    expect(oldGroup3:create({ id = "orphan8", name = "plug" })).to.reject("disposed group")
+    expect(loader.store.orphan8).to.equal(nil)
+
+    -- 4. Rebuilding @cordisjs/group created without `group = true` still accepts entry transfers
+    local root4, loader4 = T.setup()
+    loader4:mock("plug", function() end)
+    loader4:mock("settings", function(ctx)
+      ctx:provide("settings", { ok = true })
+    end)
+    loader4
+      :read({
+        { id = "settings", name = "settings" },
+        { id = "ga", name = "@cordisjs/group", config = { { id = "gx", name = "plug" } } },
+        { id = "gb", name = "@cordisjs/group", config = {} },
+      })
+      :await()
+    loader4:update("gb", { inject = { "settings", "missingGroupDep" } }):await()
+    loader4:update("gx", {}, "gb"):await()
+    expect(loader4.store.gx.parent).to.equal(loader4.store.gb.subgroup)
+    -- Renaming such a group to a plain component still rejects subsequent entry moves
+    loader4:update("gb", { name = "plain" }):await()
+    loader4:await():await()
+    expect(loader4:update("gx", {}, "gb")).to.reject("not a group")
+    cordis.await(root4:close())
+  end)
 end)
 
 describe("loader P1 lifecycle fixes: #8, #12", function()

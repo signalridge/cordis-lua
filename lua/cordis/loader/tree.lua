@@ -24,10 +24,13 @@ local function members(entry)
     return result
   end
   for _, options in ipairs(group.data) do
-    local member = tree.store[options.id]
-    if member and member.parent == group then
-      for _, m in ipairs(members(member)) do
-        result[#result + 1] = m
+    local id = type(options) == "table" and options.id or nil
+    if type(id) == "string" and id ~= "" then
+      local member = tree.store[id]
+      if member and member.parent == group then
+        for _, m in ipairs(members(member)) do
+          result[#result + 1] = m
+        end
       end
     end
   end
@@ -294,18 +297,30 @@ function EntryTree:resolveGroup(id)
     return self.root
   end
   local entry = self:resolve(id)
-  if not entry.subgroup then
+  if not entry.subgroup or not entry:_isGroupEntry() then
     error(cordis.Error.new("entry " .. id .. " is not a group"), 2)
   end
   return entry.subgroup
 end
 
+local function validatePosition(position)
+  if position == nil then
+    return
+  end
+  if type(position) ~= "number" or position ~= position or position ~= math.floor(position) then
+    error(cordis.TypeError.new("position must be an integer"), 0)
+  end
+end
+
 -- `array.splice(position ?? Infinity, 0, item)` with 1-based positions
 local function insert(list, item, position)
+  validatePosition(position)
   if position == nil or position > #list + 1 then
     position = #list + 1
   elseif position < 1 then
     position = 1
+  else
+    position = math.tointeger(position)
   end
   table.insert(list, position, item)
 end
@@ -314,10 +329,14 @@ end
 function EntryTree:create(options, parent, position)
   return utils.try(self.ctx.host, function()
     local group = self:resolveGroup(parent)
+    if group._stopped or (group.ctx.fiber and group.ctx.fiber.uid == nil) then
+      error(cordis.Error.new("cannot add entry to disposed group"), 0)
+    end
     local issues = utils.validateOptions(options, EntryTree.sep, true)
     if #issues > 0 then
       error(utils.EntryValidationError.new(issues), 0)
     end
+    validatePosition(position)
     if options.id ~= nil and options.id ~= "" and group.tree.store[options.id] then
       error(cordis.Error.new("entry " .. options.id .. " already exists"), 0)
     end
@@ -372,6 +391,7 @@ function EntryTree:update(id, options, parent, position)
           error(cordis.Error.new("entry " .. mid .. " already exists in the target tree"), 0)
         end
       end
+      validatePosition(position)
       source:unlink(entry.options)
       insert(target.data, entry.options, position)
       entry.parent = target

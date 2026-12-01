@@ -170,6 +170,94 @@ local function decInCount(target)
   end
 end
 
+local cycleWatcherCount = 0
+
+local function watchCycle(fut, cb)
+  if type(fut) == "table" and fut._state == PENDING and not fut._onWaitCycle then
+    fut._onWaitCycle = cb
+    cycleWatcherCount = cycleWatcherCount + 1
+  end
+end
+
+local function unwatchCycle(fut)
+  if type(fut) == "table" and fut._onWaitCycle then
+    fut._onWaitCycle = nil
+    cycleWatcherCount = cycleWatcherCount - 1
+  end
+end
+
+local function dependsOn(node, target, seen)
+  if rawequal(node, target) then
+    return true
+  end
+  if type(node) ~= "table" or node._state ~= PENDING then
+    return false
+  end
+  seen = seen or {}
+  if seen[node] then
+    return false
+  end
+  seen[node] = true
+  local dep = node._waitDep
+  if dep and dependsOn(dep, target, seen) then
+    return true
+  end
+  local deps = node._waitDeps
+  if deps then
+    for d in pairs(deps) do
+      if dependsOn(d, target, seen) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+M.watchCycle = watchCycle
+M.unwatchCycle = unwatchCycle
+M.dependsOn = dependsOn
+
+-- States: 0 = exploring on stack, 1 = dead, 2 = reaches `node` uncovered, 3 = reaches `node` covered
+local function findWatchCycles(cur, node, state, watchers, seenWatchers)
+  if rawequal(cur, node) then
+    return 2
+  end
+  if type(cur) ~= "table" or cur._state ~= PENDING then
+    return 1
+  end
+  local st = state[cur]
+  if st ~= nil then
+    return st == 0 and 1 or st
+  end
+  state[cur] = 0
+  local reach = 1
+  local dep = cur._waitDep
+  if dep then
+    local r = findWatchCycles(dep, node, state, watchers, seenWatchers)
+    if r == 2 or (r == 3 and reach == 1) then
+      reach = r
+    end
+  end
+  local deps = cur._waitDeps
+  if deps then
+    for d in pairs(deps) do
+      local r = findWatchCycles(d, node, state, watchers, seenWatchers)
+      if r == 2 or (r == 3 and reach == 1) then
+        reach = r
+      end
+    end
+  end
+  if reach == 2 and cur._onWaitCycle then
+    if not seenWatchers[cur] then
+      seenWatchers[cur] = true
+      watchers[#watchers + 1] = cur
+    end
+    reach = 3
+  end
+  state[cur] = reach
+  return reach
+end
+
 local function addWaitDep(node, target, cycleErr)
   if node == nil or target == nil or node._state ~= PENDING then
     return
@@ -196,6 +284,28 @@ local function addWaitDep(node, target, cycleErr)
     node._waitDeps = deps
   end
   incInCount(target)
+  if
+    cycleWatcherCount > 0
+    and type(node) ~= "thread"
+    and (node._inCount or 0) > 0
+    and type(target) == "table"
+    and target._state == PENDING
+  then
+    local watchers, seenWatchers = {}, {}
+    local res = findWatchCycles(target, node, {}, watchers, seenWatchers)
+    if res == 2 and node._onWaitCycle and not seenWatchers[node] then
+      seenWatchers[node] = true
+      watchers[#watchers + 1] = node
+    end
+    for i = 1, #watchers do
+      local w = watchers[i]
+      local cb = w._onWaitCycle
+      if cb then
+        unwatchCycle(w)
+        cb()
+      end
+    end
+  end
   if blockedCount > 0 and (type(node) == "thread" or (node._inCount or 0) > 0) then
     local canReach = false
     if type(target) == "thread" then
@@ -210,11 +320,15 @@ local function addWaitDep(node, target, cycleErr)
         local waiterCo = outWaiters[i]
         if awaitCycleErr[waiterCo] == nil then
           local awaitedFut = awaitingFuture[waiterCo]
-          if awaitedFut and findCycleError(awaitedFut, waiterCo, {}) then
-            awaitCycleErr[waiterCo] = true
-            local latch = awaitLatch[waiterCo]
-            if latch then
-              latch:open()
+          if awaitedFut then
+            while awaitedFut._state == PENDING and tryDrainDeps(awaitedFut, waiterCo, {}) do
+            end
+            if awaitedFut._state == PENDING and findCycleError(awaitedFut, waiterCo, {}) then
+              awaitCycleErr[waiterCo] = true
+              local latch = awaitLatch[waiterCo]
+              if latch then
+                latch:open()
+              end
             end
           end
         end
@@ -250,7 +364,7 @@ Future.__name = "cordis.Future"
 M.Future = Future
 
 local function isFuture(x)
-  return type(x) == "table" and getmetatable(x) == Future
+  return type(x) == "table" and rawequal(getmetatable(x), Future)
 end
 Future.is = isFuture
 M.isFuture = isFuture
@@ -433,15 +547,7 @@ M.CANCELLED = setmetatable({}, {
   end,
 })
 
----Start a user callback as its own task in `scope` and return a Future of its
----result (with `scope` nil: call it inline, as `M.call`). When the
----scope's `spawn` returns a handle with `cancel`, a second value is returned, a
----function that cancels the task if it has started and not finished, and then
----rejects the Future with `M.CANCELLED`.
-function M.start(host, scope, fn, ...)
-  if scope == nil then
-    return M.call(host, fn, ...)
-  end
+local function startTask(host, scope, callFn, fn, ...)
   local args = table.pack(...)
   local f, resolve, reject = Future.withResolvers(host)
   local started, done = false, false
@@ -456,7 +562,7 @@ function M.start(host, scope, fn, ...)
         removeWaitDep(f, taskCo)
       end,
     }, CLOSE_MT)
-    local ok, result = pcall(M.call, host, fn, table.unpack(args, 1, args.n))
+    local ok, result = pcall(callFn, host, fn, table.unpack(args, 1, args.n))
     removeWaitDep(f, taskCo)
     done = true
     if ok then
@@ -481,6 +587,19 @@ function M.start(host, scope, fn, ...)
       end
   end
   return f
+end
+
+---Start a user callback as its own task in `scope` and return a Future of its
+---result (with `scope` nil: call it inline, as `M.call`). When the
+---scope's `spawn` returns a handle with `cancel`, a second value is returned, a
+---function that cancels the task if it has started and not finished, and then
+---rejects the Future with `M.CANCELLED`.
+function M.start(host, scope, fn, ...)
+  if scope == nil then
+    local res = M.call(host, fn, ...)
+    return res
+  end
+  return startTask(host, scope, M.call, fn, ...)
 end
 
 -- functions the library itself hands to its effects (bookkeeping disposers):
@@ -545,6 +664,7 @@ local function settle(self, state, value)
   end
   self._waitCycleErr = nil
   self._drainOnAwait = nil
+  unwatchCycle(self)
   local reactions = self._reactions
   if reactions then
     self._reactions = nil
@@ -571,7 +691,7 @@ local function resolveWith(self, value)
   if self._state ~= PENDING or self._locked then
     return
   end
-  if value == self then
+  if rawequal(value, self) then
     return settle(self, REJECTED, "cannot resolve a future with itself")
   end
   if isFuture(value) then
@@ -593,6 +713,9 @@ local function resolveWith(self, value)
     local ok, fut = pcall(toFuture, value)
     if not ok then
       return settle(self, REJECTED, fut)
+    end
+    if rawequal(fut, self) then
+      return settle(self, REJECTED, "cannot resolve a future with itself")
     end
     fut._handled = true
     addWaitDep(self, fut)
@@ -655,7 +778,7 @@ function Future.resolve(host, value)
     end
     return setmetatable({ _host = host, _state = FULFILLED, _value = value }, Future)
   end
-  if getmetatable(value) == Future then
+  if rawequal(getmetatable(value), Future) then
     return value
   end
   local f = create(host)
@@ -988,7 +1111,7 @@ AsyncFunction.__name = "cordis.AsyncFunction"
 M.AsyncFunction = AsyncFunction
 
 function AsyncFunction.is(x)
-  return getmetatable(x) == AsyncFunction
+  return rawequal(getmetatable(x), AsyncFunction)
 end
 
 local function findHost(args)
@@ -996,7 +1119,7 @@ local function findHost(args)
     local a = args[i]
     if type(a) == "table" then
       local mt = getmetatable(a)
-      if mt == Future then
+      if rawequal(mt, Future) then
         return a._host
       end
       local finder = type(mt) == "table" and rawget(mt, "__cordis_host")
@@ -1015,24 +1138,22 @@ local function findHost(args)
   end
 end
 
----Run the async function on `host`; returns a Future of its result.
+local function invokePlain(_, fn, ...)
+  return fn(...)
+end
+
+---Run the async function on `host`; returns a Future of its result (and an
+---optional cancellation function when spawned in a cancellable `scope`).
 function AsyncFunction:spawn(host, ...)
+  -- the body runs in the execution context of the call
+  local scope = M.capture(host)
+  if scope then
+    return startTask(host, scope, invokePlain, self.fn, ...)
+  end
   local args = table.pack(...)
   local fn = self.fn
   local f, resolve, reject = Future.withResolvers(host)
-  -- the body runs in the execution context of the call
-  local scope = M.capture(host)
-  local spawn = scope
-      and function(body)
-        scope.spawn(function()
-          taskHosts[coroutine.running()] = host
-          body()
-        end)
-      end
-    or function(body)
-      M.spawn(host, body)
-    end
-  spawn(function()
+  M.spawn(host, function()
     local childCo = coroutine.running()
     addWaitDep(f, childCo)
     local _ <close> = setmetatable({
@@ -1057,7 +1178,8 @@ function AsyncFunction:__call(...)
   if not host then
     error("cordis.async: no host available; call it from a cordis task or pass a Context / Future argument", 2)
   end
-  return AsyncFunction.spawn(self, host, ...)
+  local f = AsyncFunction.spawn(self, host, ...)
+  return f
 end
 
 ---`async function`: returns a callable that, on every call, runs `fn` in a new
@@ -1070,10 +1192,21 @@ end
 ---Call `fn` (a plain function, callable table or AsyncFunction) on behalf of
 ---the library: an AsyncFunction is spawned on `host` directly.
 function M.call(host, fn, ...)
-  if getmetatable(fn) == AsyncFunction then
-    return AsyncFunction.spawn(fn, host, ...)
+  if rawequal(getmetatable(fn), AsyncFunction) then
+    local f = AsyncFunction.spawn(fn, host, ...)
+    return f
   end
   return fn(...)
+end
+
+---Like `M.call`, also returning the cancellation handle when `fn` is an
+---`AsyncFunction` spawned in a cancellable execution scope.
+function M.callCancellable(host, fn, ...)
+  if rawequal(getmetatable(fn), AsyncFunction) then
+    return AsyncFunction.spawn(fn, host, ...)
+  end
+  local res = fn(...)
+  return res
 end
 
 ---`await x` where `x` may or may not be a Future.

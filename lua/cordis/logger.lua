@@ -114,7 +114,7 @@ end
 -- `JSON.stringify` (best effort)
 local function stringify(value, seen)
   local t = type(value)
-  if t == "nil" or value == symbols.null then
+  if t == "nil" or rawequal(value, symbols.null) then
     return "null"
   end
   if t == "string" then
@@ -200,7 +200,7 @@ local function jsString(value)
   if value == nil then
     return "undefined"
   end
-  if value == symbols.null then
+  if rawequal(value, symbols.null) then
     return "null"
   end
   if type(value) == "number" then
@@ -310,7 +310,7 @@ function Logger.format(exporter, message)
   local oFormatter = (exporter.formatters and exporter.formatters.o) or defaultFormatters.o
   for j = i, n do
     local arg = args[j]
-    if type(arg) == "table" and arg ~= symbols.null then
+    if type(arg) == "table" and not rawequal(arg, symbols.null) then
       local ok, formatted = pcall(oFormatter, arg, exporter, message)
       if ok then
         arg = formatted
@@ -386,8 +386,7 @@ function Logger:_method(type_, level)
     local sn = service._snMessage
     local host = service.ctx.host
     local ts = (host and host.now and host.now()) or (os and os.time and os.time() * 1000) or 0
-    for _, entry in ipairs(service.exporters:entries()) do
-      local id, exporter = entry[1], entry[2]
+    for id, exporter in service.exporters:pairs() do
       local levels = exporter.levels
       local targetLevel = (levels and (levels[this.name] or levels.default)) or this.level or LoggerLevel.INFO
       if targetLevel >= level then

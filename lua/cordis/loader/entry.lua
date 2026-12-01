@@ -35,7 +35,7 @@ end
 
 -- JS `!!value` with Lua truthiness
 local function truthy(v)
-  return v ~= nil and v ~= false and v ~= cordis.null
+  return v ~= nil and v ~= false and not rawequal(v, cordis.null)
 end
 
 local Entry = cordis.class("Entry")
@@ -110,7 +110,7 @@ end
 function Entry.merge(target, options)
   for _, key in ipairs(utils.ownKeys(options)) do
     local value = utils.getOwn(options, key)
-    if value == cordis.null then
+    if rawequal(value, cordis.null) then
       if proto.is(target) then
         proto.delete(target, key)
       else
@@ -220,7 +220,7 @@ end
 -- returns whether `inject` changed, or nil on failure
 function Entry:_resolveInject()
   local raw = self.options.inject
-  if raw == nil or raw == cordis.null then
+  if raw == nil or rawequal(raw, cordis.null) then
     if isEmptyPlain(self.inject) then
       return false
     end
@@ -656,10 +656,29 @@ function Entry:_registered()
   return self.parent.tree.store[self.options.id] == self
 end
 
+function Entry:_isGroupEntry()
+  if not self:_registered() then
+    return false
+  end
+  if self.innerFiber and self.innerFiber.uid ~= nil then
+    local cb = self.innerFiber.runtime.callback
+    return isSubclassOf(cb, EntryGroup) or isSubclassOf(cb, treeModule.EntryTree)
+  end
+  local isGroup = self.options.group == true
+    or (self._groupName ~= nil and self._groupName == self.options.name and self.options.group ~= false)
+  return isGroup and (self._initTask ~= nil or (self.outerFiber ~= nil and self.outerFiber.uid ~= nil))
+end
+
 function Entry:_start(ctx, component)
   local Context = cordis.Context
   if not self:_registered() then
     return
+  end
+  if isSubclassOf(component, EntryGroup) or isSubclassOf(component, treeModule.EntryTree) then
+    self._groupName = self.options.name
+  else
+    self.subgroup = nil
+    self._groupName = nil
   end
   -- a group still starts; its verdict only reaches its children
   self:_resolveDisabled(ctx)

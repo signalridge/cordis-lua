@@ -362,8 +362,14 @@ M.handler = {
         local res = getter(ctx, receiver)
         -- cache bound mixin methods on non-service root/plain-chain targets (e.g. events,
         -- reflect, registry, fiber) when there is no overriding receiver
-        if receiver == nil and type(res) == "function" and resolveEpoch.n == epoch and not tReflect.props[meta.key] then
-          local rawSvc = (tkv and tkv[meta.key]) or ctx[meta.key]
+        if
+          receiver == nil
+          and type(res) == "function"
+          and resolveEpoch.n == epoch
+          and not tReflect.props[meta.key]
+          and protoState[ctx] ~= nil
+        then
+          local rawSvc = ctx[meta.key]
           local ss = protoState[rawSvc]
           while ss and ss.handler do
             rawSvc = ss.target
@@ -694,9 +700,11 @@ rootHandler = {
         -- there is no overriding receiver and no string own key on `ctx` shadows `srcKey`.
         if receiver == nil and not tReflect.props[srcKey] then
           local cs = protoState[ctx]
-          local noShadowKey = cs == nil
-            or cs.handler ~= nil
-            or (cs.strEpoch == proto._strSkipEpoch() and cs.k1 ~= srcKey and cs.strOwnOnly ~= srcKey)
+          local noShadowKey = cs ~= nil
+            and (
+              rawequal(cs.target, target)
+              or (cs.strEpoch == proto._strSkipEpoch() and cs.k1 ~= srcKey and cs.strOwnOnly ~= srcKey)
+            )
           if noShadowKey then
             local rawSvc = tkv[srcKey]
             if type(rawSvc) == "table" then
@@ -757,11 +765,14 @@ rootHandler = {
           end
         end
         local res = getter(ctx, receiver)
-        if receiver == nil and type(res) == "function" and resolveEpoch.n == epoch and not tReflect.props[srcKey] then
-          local rawSvc = tkv[srcKey]
-          if rawSvc == nil then
-            rawSvc = ctx[srcKey]
-          end
+        if
+          receiver == nil
+          and type(res) == "function"
+          and resolveEpoch.n == epoch
+          and not tReflect.props[srcKey]
+          and protoState[ctx] ~= nil
+        then
+          local rawSvc = ctx[srcKey]
           local ss = protoState[rawSvc]
           while ss and ss.handler do
             rawSvc = ss.target
@@ -866,12 +877,12 @@ local function unwrapReflect(self)
   local s = protoState[self]
   if s and s.handler then
     local raw = s.target
-    if getmetatable(raw) == ReflectService then
+    if rawequal(getmetatable(raw), ReflectService) then
       local tc = s.context
       local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
       return raw, ctx
     end
-  elseif getmetatable(self) == ReflectService then
+  elseif rawequal(getmetatable(self), ReflectService) then
     return self, rawget(self, "ctx")
   end
   return self, self.ctx
@@ -1156,7 +1167,7 @@ function ReflectService:mixin(source, mixins)
           end
           local mixin = receiver and trace.withProps(receiver, service) or service
           local value = get(service, propKey, mixin)
-          if not proto.callable(value) or getmetatable(value) == Symbol then
+          if not proto.callable(value) or rawequal(getmetatable(value), Symbol) then
             return value
           end
           -- bound method: the receiver passed by the caller is replaced; reuse per
