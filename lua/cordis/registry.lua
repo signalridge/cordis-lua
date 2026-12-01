@@ -248,23 +248,48 @@ function RegistryService:replace(oldComponent, newComponent)
     error(invalid(newComponent), 2)
   end
 
+  local runtime = self._internal:get(oldKey)
+  local fibers = runtime and runtime.fibers:values() or {}
+  if #fibers == 0 then
+    -- `next` is an implementation of its own again
+    self._aliases[key] = nil
+    if oldKey ~= key then
+      self._internal:delete(oldKey)
+      self._aliases[oldKey] = newComponent
+    end
+    return fibers
+  end
+
+  local inject = Inject.resolve(proto.get(newComponent, "inject", newComponent))
+  local target = self._internal:get(key) or self:_create(key, newComponent)
+
   -- `next` is an implementation of its own again
   self._aliases[key] = nil
-  local runtime = self._internal:get(oldKey)
-  local target = self._internal:get(key)
   if oldKey ~= key then
     self._internal:delete(oldKey)
     self._aliases[oldKey] = newComponent
   end
 
-  local fibers = runtime and runtime.fibers:values() or {}
-  if #fibers == 0 then
-    return fibers
-  end
-  target = target or self:_create(key, newComponent)
-
   for _, fiber in ipairs(fibers) do
-    fiber:_replace(target, Inject.resolve(proto.get(newComponent, "inject", newComponent)))
+    if fiber.uid ~= nil and fiber.runtime ~= target then
+      fiber._remove()
+      fiber._remove = target.fibers:push(fiber)
+      fiber.runtime = target
+    end
+  end
+
+  local errs
+  for _, fiber in ipairs(fibers) do
+    if fiber.uid ~= nil and fiber.runtime == target then
+      local ok, err = pcall(fiber._replace, fiber, target, inject)
+      if not ok then
+        errs = errs or {}
+        errs[#errs + 1] = err == nil and symbols.null or err
+      end
+    end
+  end
+  if errs then
+    error(#errs == 1 and errs[1] or errors.AggregateError.new(errs, "one or more observers failed"), 0)
   end
   return fibers
 end

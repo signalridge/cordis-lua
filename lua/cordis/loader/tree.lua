@@ -76,11 +76,26 @@ EntryTree.sep = ":"
 function EntryTree:constructor(ctx)
   self.ctx = ctx
   self.store = proto.create(nil)
+  self._disposals = cordis.ordered.Set.new()
   self.root = EntryGroup.new(self.ctx, self)
   local entry = self.ctx[Entry.key]
   if entry then
     entry.subtree = self
   end
+end
+
+function EntryTree:_trackDisposal(task)
+  if not task or self._disposals:has(task) then
+    return
+  end
+  if Future.is(task) and task:state() ~= "pending" then
+    return
+  end
+  self._disposals:add(task)
+  local function release()
+    self._disposals:delete(task)
+  end
+  task:_next(release, release)
 end
 
 EntryTree.__get.context = function(self)
@@ -101,20 +116,51 @@ function EntryTree:entries()
   return result
 end
 
-function EntryTree:getTasks()
-  local tasks = {}
-  for _, entry in ipairs(self:entries()) do
+local function isPendingTask(task)
+  return not Future.is(task) or task:state() == "pending"
+end
+
+local function collectTreeTasks(tree, tasks, seen)
+  for _, id in ipairs(proto.ownKeys(tree.store)) do
+    local entry = tree.store[id]
     if entry._initTask then
-      tasks[#tasks + 1] = entry._initTask
+      if isPendingTask(entry._initTask) and not seen[entry._initTask] then
+        seen[entry._initTask] = true
+        tasks[#tasks + 1] = entry._initTask
+      end
     else
-      if entry.outerFiber and entry.outerFiber.inertia then
+      if entry.outerFiber and entry.outerFiber.inertia and not seen[entry.outerFiber.inertia] then
+        seen[entry.outerFiber.inertia] = true
         tasks[#tasks + 1] = entry.outerFiber.inertia
       end
-      if entry.innerFiber and entry.innerFiber.inertia then
+      if entry.innerFiber and entry.innerFiber.inertia and not seen[entry.innerFiber.inertia] then
+        seen[entry.innerFiber.inertia] = true
         tasks[#tasks + 1] = entry.innerFiber.inertia
       end
     end
+    if entry._disposals then
+      for task in entry._disposals:pairs() do
+        if isPendingTask(task) and not seen[task] then
+          seen[task] = true
+          tasks[#tasks + 1] = task
+        end
+      end
+    end
+    if entry.subtree then
+      collectTreeTasks(entry.subtree, tasks, seen)
+    end
   end
+  for task in tree._disposals:pairs() do
+    if isPendingTask(task) and not seen[task] then
+      seen[task] = true
+      tasks[#tasks + 1] = task
+    end
+  end
+end
+
+function EntryTree:getTasks()
+  local tasks = {}
+  collectTreeTasks(self, tasks, {})
   return tasks
 end
 

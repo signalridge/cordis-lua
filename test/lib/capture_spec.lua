@@ -329,6 +329,13 @@ describe("host.capture, cancellable apply", function()
   -- cancelled: the rest of the component never runs, its to-be-closed values close
   it("cancels the apply task of a fiber disposed while loading", function()
     withContexts({}, function(sched, root)
+      local logged = 0
+      root.logger:exporter({
+        levels = { default = 3 },
+        export = function()
+          logged = logged + 1
+        end,
+      })
       local gate = sched.host.latch()
       local log = {}
       local fiber = root:use(function()
@@ -347,7 +354,29 @@ describe("host.capture, cancellable apply", function()
       gate:open()
       sched.host.sleep(0)
       expect(fiber.state).to.equal(FiberState.DISPOSED)
+      expect(fiber.error).to.equal(nil)
+      expect(logged).to.equal(0)
       expect(log).to.deep.equal({ "applying", "closed" })
+    end)
+  end)
+
+  it("preserves failure when a live fiber rejects with future.CANCELLED under capture", function()
+    both(function(sched, root)
+      local logged = 0
+      root.logger:exporter({
+        levels = { default = 3 },
+        export = function()
+          logged = logged + 1
+        end,
+      })
+      local fiber = root:use(function()
+        return Future.reject(sched.host, future.CANCELLED)
+      end)
+      local err = expect(fiber:await()).to.reject()
+      expect(err).to.equal(future.CANCELLED)
+      expect(fiber.state).to.equal(FiberState.FAILED)
+      expect(fiber.error).to.equal(future.CANCELLED)
+      expect(logged).to.equal(1)
     end)
   end)
 

@@ -81,7 +81,8 @@ function EntryGroup:_reject(options, issues)
   local entry = self.tree.store[id]
   if entry then
     proto.delete(self.tree.store, id)
-    entry:dispose()
+    self.tree:_trackDisposal(entry:dispose())
+    self.tree:_trackDisposal(entry._initTask)
   end
   local frames = self:getOuterStack(id)
   if #frames == 0 then
@@ -115,7 +116,8 @@ function EntryGroup:remove(id, isDispose)
   -- distinguishes "removed by the loader" from "disposed itself" by checking
   -- whether the entry is still in the store.
   proto.delete(self.tree.store, id)
-  entry:dispose()
+  self.tree:_trackDisposal(entry:dispose())
+  self.tree:_trackDisposal(entry._initTask)
   if not isDispose then
     self:unlink(entry.options)
   end

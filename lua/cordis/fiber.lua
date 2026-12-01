@@ -739,22 +739,28 @@ function Fiber:_updateState(callback)
   if oldState == ACTIVE then
     local ok1, err1 = pcall(notifyProvisions, self)
     -- FIXME internal/fiber-info
+    -- a listener cannot interrupt the transition that published the state
     local ok2, err2 = pcall(self.context.emit, self.context, "internal/status", self, oldState)
+    if not ok2 then
+      pcall(function()
+        self.ctx.logger:error(err2)
+      end)
+    end
     if not ok1 then
       error(err1, 0)
-    end
-    if not ok2 then
-      error(err2, 0)
     end
     return
   end
   -- FIXME internal/fiber-info
+  -- a listener cannot interrupt the transition that published the state
   local ok, err = pcall(self.context.emit, self.context, "internal/status", self, oldState)
+  if not ok then
+    pcall(function()
+      self.ctx.logger:error(err)
+    end)
+  end
   if self.state == ACTIVE then
     notifyProvisions(self)
-  end
-  if not ok then
-    error(err, 0)
   end
 end
 
@@ -793,6 +799,9 @@ function Fiber:_checkImpl(name)
 end
 
 function Fiber:_replace(runtime, inject)
+  if self.uid == nil then
+    return
+  end
   if runtime ~= self.runtime then
     self._remove()
     self._remove = runtime.fibers:push(self)
@@ -802,14 +811,27 @@ function Fiber:_replace(runtime, inject)
   injectIndex.set(self, inject)
   -- `locate` reads runtime and inject
   resolveEpoch.bump()
-  self.context:emit("internal/replace", self)
+  local okReplace, errReplace = pcall(self.context.emit, self.context, "internal/replace", self)
+  if self.uid == nil then
+    if not okReplace then
+      error(errReplace, 0)
+    end
+    return
+  end
   self._store = proto.create(nil)
   for _, name in ipairs(proto.ownKeys(self.inject)) do
     self:_checkImpl(name)
   end
   self._error = nil
   self._revision = self._revision + 1
-  self:_refresh()
+  local okRefresh, errRefresh = pcall(self._refresh, self)
+  if not okReplace and not okRefresh then
+    error(errors.AggregateError.new({ errReplace, errRefresh }, "one or more observers failed"), 0)
+  elseif not okReplace then
+    error(errReplace, 0)
+  elseif not okRefresh then
+    error(errRefresh, 0)
+  end
 end
 
 function Fiber:_refresh()
@@ -874,6 +896,7 @@ function Fiber:_reload()
     end
   end
   local oldEpoch = self._runner.epoch
+  local cancelledByDispose = false
   -- one job hop before executing, like upstream's `await Promise.resolve()`
   return Future.resolve(host, nil)
     :_next(function()
@@ -888,7 +911,13 @@ function Fiber:_reload()
         if self._scope and future.inDrainer() then
           local f, cancel = future.start(host, self._scope, execute)
           if cancel then
-            self._cancelApply = cancel
+            self._cancelApply = function()
+              if cancel() then
+                cancelledByDispose = true
+                return true
+              end
+              return false
+            end
             return f:_next(function(v)
               self._cancelApply = nil
               return v
@@ -903,8 +932,9 @@ function Fiber:_reload()
       end
     end)
     :_next(function() end, function(err)
-      -- a cancelled apply is the dispose that cancelled it, not a failure
-      if err == future.CANCELLED then
+      -- only disposal-induced cancellation is suppressed per docs/deviations.md;
+      -- a live fiber whose initialization rejects with CANCELLED must still fail
+      if err == future.CANCELLED and cancelledByDispose then
         return
       end
       -- A superseded load still needs cleanup, but cannot fail the new target.

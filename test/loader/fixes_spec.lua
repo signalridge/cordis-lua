@@ -210,3 +210,332 @@ describe("loader release fixes", function()
     end
   )
 end)
+
+describe("loader P1 lifecycle fixes: #8, #12", function()
+  -- #8: keep removed loader entries tracked until asynchronous disposal completes
+  it("waits in tree:await() for async disposal of removed entries", function()
+    local _, loader = T.setup()
+    local gate, open = cordis.Future.withResolvers(loader.ctx.host)
+    local disposed = false
+    loader:mock("slow", function()
+      return function()
+        gate:await()
+        disposed = true
+      end
+    end)
+
+    local id = loader:create({ id = "s", name = "slow" }):await()
+    loader:await():await()
+    expect(loader:expectFiber(id).state).to.equal(FiberState.ACTIVE)
+
+    loader:remove(id)
+    expect(loader.store[id]).to.equal(nil)
+
+    local settled = false
+    local waiting = loader:await():next(function()
+      settled = true
+    end)
+    T.sleep()
+    expect(disposed).to.equal(false)
+    expect(settled).to.equal(false)
+
+    open()
+    waiting:await()
+    expect(disposed).to.equal(true)
+    expect(settled).to.equal(true)
+  end)
+
+  it(
+    "waits in tree:await() when a group update removes an entry with async disposal or an already-disabled entry",
+    function()
+      local _, loader = T.setup()
+      local gate1, open1 = cordis.Future.withResolvers(loader.ctx.host)
+      local gate2, open2 = cordis.Future.withResolvers(loader.ctx.host)
+      local done1, done2 = false, false
+      loader:mock("s1", function()
+        return function()
+          gate1:await()
+          done1 = true
+        end
+      end)
+      loader:mock("s2", function()
+        return function()
+          gate2:await()
+          done2 = true
+        end
+      end)
+      loader:mock("settings", function(ctx)
+        ctx:provide("settings", {})
+      end)
+
+      loader
+        :read({
+          { id = "settings", name = "settings" },
+          { id = "a", name = "s1" },
+          { id = "b", name = "s2", inject = { "settings" } },
+        })
+        :await()
+
+      -- Disable b (clears outerFiber while innerFiber disposes), then remove both via root:update
+      loader:update("b", { disabled = true }):await()
+      loader.root:update({ { id = "settings", name = "settings" } }):await()
+
+      local settled = false
+      local waiting = loader:await():next(function()
+        settled = true
+      end)
+      T.sleep()
+      expect(settled).to.equal(false)
+      expect(done1).to.equal(false)
+      expect(done2).to.equal(false)
+
+      open1()
+      T.sleep()
+      expect(done1).to.equal(true)
+      expect(settled).to.equal(false)
+
+      open2()
+      waiting:await()
+      expect(done2).to.equal(true)
+      expect(settled).to.equal(true)
+    end
+  )
+
+  -- #12: keep previous loader generations tracked and sequenced across nonblocking disable -> re-enable
+  it("preserves nonblocking disable and sequences re-enable after async disposal completes", function()
+    local _, loader = T.setup()
+    local gate, open = cordis.Future.withResolvers(loader.ctx.host)
+    local applies, disposes = 0, 0
+    local plug = loader:mock("plug", function()
+      applies = applies + 1
+      local gen = applies
+      return function()
+        if gen == 1 then
+          gate:await()
+        end
+        disposes = disposes + 1
+      end
+    end)
+
+    local id = loader:create({ id = "p", name = "plug" }):await()
+    loader:await():await()
+    expect(applies).to.equal(1)
+
+    -- Disable must remain nonblocking (resolves before gate opens)
+    loader:update(id, { disabled = true }):await()
+    T.sleep()
+    expect(applies).to.equal(1)
+    expect(disposes).to.equal(0)
+
+    -- Re-enable before async disposal completes
+    local reenable = loader:update(id, { disabled = cordis.null })
+    T.sleep()
+    expect(applies).to.equal(1)
+    expect(disposes).to.equal(0)
+
+    local settled = false
+    local waiting = loader:await():next(function()
+      settled = true
+    end)
+    T.sleep()
+    expect(settled).to.equal(false)
+    expect(applies).to.equal(1)
+
+    open()
+    reenable:await()
+    waiting:await()
+    expect(disposes).to.equal(1)
+    expect(applies).to.equal(2)
+    expect(loader:expectFiber(id).state).to.equal(FiberState.ACTIVE)
+    expect(loader.ctx.registry:get(plug).fibers:length()).to.equal(1)
+  end)
+
+  it("sequences re-enable after async disposal for entries with inject (outerFiber)", function()
+    local _, loader = T.setup()
+    local gate, open = cordis.Future.withResolvers(loader.ctx.host)
+    local applies, disposes = 0, 0
+    loader:mock("settings", function(ctx)
+      ctx:provide("settings", {})
+    end)
+    local plug = loader:mock("plug", function()
+      applies = applies + 1
+      local gen = applies
+      return function()
+        if gen == 1 then
+          gate:await()
+        end
+        disposes = disposes + 1
+      end
+    end)
+
+    loader
+      :read({
+        { id = "settings", name = "settings" },
+        { id = "p", name = "plug", inject = { "settings" } },
+      })
+      :await()
+    expect(applies).to.equal(1)
+
+    loader:update("p", { disabled = true }):await()
+    local reenable = loader:update("p", { disabled = cordis.null })
+    T.sleep()
+    expect(applies).to.equal(1)
+    expect(disposes).to.equal(0)
+
+    local settled = false
+    local waiting = loader:await():next(function()
+      settled = true
+    end)
+    T.sleep()
+    expect(settled).to.equal(false)
+
+    open()
+    reenable:await()
+    waiting:await()
+    expect(disposes).to.equal(1)
+    expect(applies).to.equal(2)
+    expect(loader:expectFiber("p").state).to.equal(FiberState.ACTIVE)
+    expect(loader.ctx.registry:get(plug).fibers:length()).to.equal(1)
+  end)
+
+  it("does not apply when disabled again or removed while awaiting previous generation disposal", function()
+    local _, loader = T.setup()
+    local gate1, open1 = cordis.Future.withResolvers(loader.ctx.host)
+    local gate2, open2 = cordis.Future.withResolvers(loader.ctx.host)
+    local applies, disposes = 0, 0
+    loader:mock("p1", function()
+      applies = applies + 1
+      return function()
+        gate1:await()
+        disposes = disposes + 1
+      end
+    end)
+    loader:mock("p2", function()
+      applies = applies + 1
+      return function()
+        gate2:await()
+        disposes = disposes + 1
+      end
+    end)
+
+    loader:read({ { id = "a", name = "p1" }, { id = "b", name = "p2" } }):await()
+    expect(applies).to.equal(2)
+
+    -- a: disable -> re-enable -> disable again before gate1 opens
+    loader:update("a", { disabled = true }):await()
+    loader:update("a", { disabled = cordis.null })
+    loader:update("a", { disabled = true }):await()
+
+    -- b: disable -> re-enable -> remove before gate2 opens
+    loader:update("b", { disabled = true }):await()
+    loader:update("b", { disabled = cordis.null })
+    loader:remove("b")
+
+    T.sleep()
+    expect(applies).to.equal(2)
+    expect(disposes).to.equal(0)
+
+    open1()
+    open2()
+    loader:await():await()
+    expect(disposes).to.equal(2)
+    expect(applies).to.equal(2)
+    expect(loader.store.a.disabled).to.equal(true)
+    expect(loader.store.b).to.equal(nil)
+  end)
+
+  it("waits for async disposal after _reject removes an existing entry and on nested subtrees", function()
+    local L2 = require("cordis.loader")
+    local _, loader = T.setup()
+    local gate1, open1 = cordis.Future.withResolvers(loader.ctx.host)
+    local gate2, open2 = cordis.Future.withResolvers(loader.ctx.host)
+    local done1, done2 = false, false
+
+    loader:mock("slow1", function()
+      return function()
+        gate1:await()
+        done1 = true
+      end
+    end)
+    loader:mock("slow2", function()
+      return function()
+        gate2:await()
+        done2 = true
+      end
+    end)
+
+    local Tree = cordis.class("SubTree", L2.EntryTree)
+    Tree.inject = { "loader" }
+    function Tree:commit() end
+    function Tree:import()
+      return cordis.Future.resolve(self.ctx.host, loader.modules.slow2)
+    end
+    Tree[cordis.symbols.init] = function(self)
+      return self.root:update({ { id = "sub", name = "slow2" } })
+    end
+    loader.modules.tree = Tree
+
+    loader
+      :read({
+        { id = "a", name = "slow1" },
+        { id = "t", name = "tree" },
+      })
+      :await()
+
+    local subtree = loader.store.t.subtree
+    -- Trigger EntryGroup:_reject on existing entry "a" via invalid options
+    loader.root:update({ { id = "a", name = 123 }, { id = "t", name = "tree" } }):await()
+    subtree:remove("sub")
+
+    local settled = false
+    local waiting = loader:await():next(function()
+      settled = true
+    end)
+    T.sleep()
+    expect(settled).to.equal(false)
+    expect(done1).to.equal(false)
+    expect(done2).to.equal(false)
+
+    open1()
+    open2()
+    waiting:await()
+    expect(done1).to.equal(true)
+    expect(done2).to.equal(true)
+    expect(settled).to.equal(true)
+  end)
+
+  it("sequences re-enable after self-dispose with async cleanup", function()
+    local _, loader = T.setup()
+    local gate, open = cordis.Future.withResolvers(loader.ctx.host)
+    local applies, disposes = 0, 0
+    loader:mock("selfdisposing", function(ctx)
+      applies = applies + 1
+      local gen = applies
+      if gen == 1 then
+        ctx.fiber:dispose()
+      end
+      return function()
+        if gen == 1 then
+          gate:await()
+        end
+        disposes = disposes + 1
+      end
+    end)
+
+    local id = loader:create({ id = "s", name = "selfdisposing" }):await()
+    T.sleep()
+    expect(applies).to.equal(1)
+    expect(disposes).to.equal(0)
+
+    local reenable = loader:update(id, { disabled = cordis.null })
+    T.sleep()
+    expect(applies).to.equal(1)
+
+    open()
+    reenable:await()
+    loader:await():await()
+    expect(disposes).to.equal(1)
+    expect(applies).to.equal(2)
+    expect(loader:expectFiber(id).state).to.equal(FiberState.ACTIVE)
+  end)
+end)

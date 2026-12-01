@@ -446,3 +446,197 @@ describe("release fixes: trace, effects, services, registry", function()
     expect(applyCount).to.equal(1)
   end)
 end)
+
+describe("P1 lifecycle fixes: #9, #10, #11", function()
+  -- #9: registry membership & fiber state stay consistent when replacement observers throw
+  it("keeps registry membership and all fibers consistent when internal/replace throws", function()
+    local root = U.root()
+    local disposeOld = spy.fn()
+    local old = spy.fn(function()
+      return disposeOld
+    end)
+    local nextC = spy.fn()
+    local f1 = cordis.await(root:use(old, "a"))
+    local f2 = cordis.await(root:use(old, "b"))
+
+    local throwOnFirst = true
+    local off = root:on("internal/replace", function(fiber)
+      if throwOnFirst and fiber == f1 then
+        throwOnFirst = false
+        error(cordis.Error.new("replace observer boom"))
+      end
+    end)
+
+    expect(function()
+      root.registry:replace(old, nextC)
+    end).to.throw("replace observer boom")
+    off()
+
+    cordis.await(f1:await())
+    cordis.await(f2:await())
+
+    local nextRt = root.registry:get(nextC)
+    expect(nextRt).to.be.ok()
+    expect(root.registry.size).to.equal(1)
+    expect(root.registry:get(old)).to.equal(nextRt)
+    expect(nextRt.fibers:length()).to.equal(2)
+    expect(f1.runtime).to.equal(nextRt)
+    expect(f2.runtime).to.equal(nextRt)
+    expect(f1.state).to.equal(FiberState.ACTIVE)
+    expect(f2.state).to.equal(FiberState.ACTIVE)
+    expect(disposeOld.calls).to.have.length(2)
+    expect(nextC.calls).to.have.length(2)
+
+    cordis.await(f1:dispose())
+    expect(root.registry:has(nextC)).to.equal(true)
+    cordis.await(f2:dispose())
+    expect(root.registry.size).to.equal(0)
+  end)
+
+  it("keeps target runtime registered if an earlier fiber disposes itself during internal/replace", function()
+    local root = U.root()
+    local old = function() end
+    local nextC = spy.fn()
+    local f1 = cordis.await(root:use(old, "a"))
+    local f2 = cordis.await(root:use(old, "b"))
+
+    local off = root:on("internal/replace", function(fiber)
+      if fiber == f1 then
+        fiber:dispose()
+      end
+    end)
+
+    root.registry:replace(old, nextC)
+    off()
+    cordis.await(f1:await())
+    cordis.await(f2:await())
+
+    local nextRt = root.registry:get(nextC)
+    expect(nextRt).to.be.ok()
+    expect(root.registry.size).to.equal(1)
+    expect(nextRt.fibers:length()).to.equal(1)
+    expect(f2.runtime).to.equal(nextRt)
+    expect(f2.state).to.equal(FiberState.ACTIVE)
+    expect(nextC.calls).to.have.length(1)
+  end)
+
+  it("does not mutate registry membership if newComponent.inject throws during replace", function()
+    local root = U.root()
+    local old = function() end
+    local f1 = cordis.await(root:use(old))
+    local oldRt = f1.runtime
+    local badNext = setmetatable({
+      apply = function() end,
+    }, {
+      __index = function(_, k)
+        if k == "inject" then
+          error(cordis.Error.new("bad inject getter"))
+        end
+      end,
+    })
+
+    expect(function()
+      root.registry:replace(old, badNext)
+    end).to.throw("bad inject getter")
+
+    expect(root.registry.size).to.equal(1)
+    expect(root.registry:get(old)).to.equal(oldRt)
+    expect(root.registry:has(badNext)).to.equal(false)
+    expect(f1.runtime).to.equal(oldRt)
+    expect(oldRt.fibers:length()).to.equal(1)
+  end)
+
+  -- #10: cancelled initialization Future on a live fiber must fail the fiber, not activate it
+  it("fails a live fiber whose initialization rejects with future.CANCELLED", function()
+    local root = U.root()
+    local logged = spy.fn()
+    root.logger.error = logged
+    local cleaned = spy.fn()
+    local dependentStarted = spy.fn()
+
+    local fiber = root:use(function(ctx)
+      ctx:provide("svc", { ok = true })
+      ctx:effect(function()
+        return cleaned
+      end)
+      return cordis.Future.reject(U.host(), cordis.future.CANCELLED)
+    end)
+    local dep = root:inject({ "svc" }, dependentStarted)
+
+    local err = expect(fiber:await()).to.reject()
+    expect(err).to.equal(cordis.future.CANCELLED)
+    expect(fiber.state).to.equal(FiberState.FAILED)
+    expect(fiber.error).to.equal(cordis.future.CANCELLED)
+    expect(cleaned.calls).to.have.length(1)
+    expect(dependentStarted.calls).to.have.length(0)
+    expect(dep.state).to.equal(FiberState.PENDING)
+    expect(logged.calls).to.have.length(1)
+  end)
+
+  -- #11: status observer exceptions must not abort lifecycle transitions or teardown
+  it("completes lifecycle transitions, reload, and async teardown when internal/status throws", function()
+    local root = U.root()
+    local logged = spy.fn()
+    root.logger.error = logged
+    local secondStatus = spy.fn()
+    local cleaned = false
+    local gate, openGate = cordis.Future.withResolvers(U.host())
+
+    root:on("internal/status", function(f)
+      if f.runtime then
+        error(cordis.Error.new("status observer boom"))
+      end
+    end)
+    -- EventsService:emit() stops at first throwing listener
+    root:on("internal/status", secondStatus)
+
+    local runs = 0
+    local fiber = root:use(function(ctx)
+      runs = runs + 1
+      ctx:provide("svc", { n = runs })
+      return function()
+        if runs == 2 then
+          gate:await()
+          cleaned = true
+        end
+      end
+    end)
+
+    expect(cordis.await(fiber:await())).to.equal(fiber)
+    expect(fiber.state).to.equal(FiberState.ACTIVE)
+    expect(fiber.error).to.equal(nil)
+    expect(secondStatus.calls).to.have.length(0)
+    expect(#logged.calls >= 2).to.equal(true)
+
+    local restarting = fiber:restart()
+    cordis.await(restarting)
+    expect(fiber.state).to.equal(FiberState.ACTIVE)
+    expect(runs).to.equal(2)
+
+    local disposing = fiber:dispose()
+    U.sleep(0)
+    expect(cleaned).to.equal(false)
+    expect(fiber.state).to.equal(FiberState.UNLOADING)
+    openGate()
+    cordis.await(disposing)
+    expect(cleaned).to.equal(true)
+    expect(fiber.state).to.equal(FiberState.DISPOSED)
+
+    -- PENDING -> DISPOSED with throwing internal/status
+    local pending = root:inject({ "never-provided" }, function() end)
+    expect(pending.state).to.equal(FiberState.PENDING)
+    cordis.await(pending:dispose())
+    expect(pending.state).to.equal(FiberState.DISPOSED)
+
+    -- EventsService:emit() still propagates first error directly to non-status callers
+    local probeSecond = spy.fn()
+    root:on("probe", function()
+      error(cordis.Error.new("probe boom"))
+    end)
+    root:on("probe", probeSecond)
+    expect(function()
+      root:emit("probe")
+    end).to.throw("probe boom")
+    expect(probeSecond.calls).to.have.length(0)
+  end)
+end)
