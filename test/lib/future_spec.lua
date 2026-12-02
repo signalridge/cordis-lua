@@ -653,5 +653,95 @@ describe("Future regressions", function()
     end)
     _G.debug = savedDebug
     assert(okFallback, fallbackErr)
+
+    -- Primitive-type callable metatable and proxy wrapping it remain callable.
+    local savedNumMt = debug.getmetatable(0)
+    local okNum, numErr = pcall(function()
+      debug.setmetatable(0, {
+        __call = function(_, v)
+          return v * 3
+        end,
+      })
+      local numProxy = proto.proxy(0, {})
+      expect(proto.callable(0)).to.equal(true)
+      expect(proto.callable(numProxy)).to.equal(true)
+      expect(proto.apply(numProxy, numProxy, 7)).to.equal(21)
+      expect(Future.resolve(host, 7):next(numProxy):await()).to.equal(21)
+    end)
+    debug.setmetatable(0, savedNumMt)
+    assert(okNum, numErr)
+
+    -- Explicit apply = false falls back to the callable target.
+    local falseTrap = proto.proxy(protectedTbl, { apply = false })
+    expect(proto.callable(falseTrap)).to.equal(true)
+    expect(Future.resolve(host, 7):next(falseTrap):await()).to.equal(21)
+
+    -- Proxy handler trap lookup happens inside the settled reaction, at most once, only for the taken branch.
+    local boom = { code = "trap-getter" }
+    local trapLookups = 0
+    local throwingTrap = proto.proxy(
+      {},
+      setmetatable({}, {
+        __index = function(_, k)
+          if k == "apply" then
+            trapLookups = trapLookups + 1
+            error(boom, 0)
+          end
+        end,
+      })
+    )
+    local ignored = Future.resolve(host, 11):next(nil, throwingTrap):await()
+    expect(ignored).to.equal(11)
+    expect(trapLookups).to.equal(0)
+
+    local pending, resolvePending = Future.withResolvers(host)
+    local throwingNext = pending:next(throwingTrap)
+    expect(trapLookups).to.equal(0)
+    resolvePending(1)
+    local nextBox = throwingNext
+      :next(function()
+        return { unexpected = true }
+      end, function(e)
+        return { captured = e }
+      end)
+      :await()
+    expect(trapLookups).to.equal(1)
+    expect(nextBox.captured).to.equal(boom)
+
+    trapLookups = 0
+    local finPending, resolveFin = Future.withResolvers(host)
+    local throwingFin = finPending:finally(throwingTrap)
+    expect(trapLookups).to.equal(0)
+    resolveFin(2)
+    local finBox = throwingFin
+      :next(function()
+        return { unexpected = true }
+      end, function(e)
+        return { captured = e }
+      end)
+      :await()
+    expect(trapLookups).to.equal(1)
+    expect(finBox.captured).to.equal(boom)
+
+    local dynLookups = 0
+    local dynTrap = proto.proxy(
+      {},
+      setmetatable({}, {
+        __index = function(_, k)
+          if k == "apply" then
+            dynLookups = dynLookups + 1
+            return function(_, _, v)
+              return v * 5
+            end
+          end
+        end,
+      })
+    )
+    local dynPending, resolveDyn = Future.withResolvers(host)
+    local dynNext = dynPending:next(dynTrap)
+    expect(dynLookups).to.equal(0)
+    resolveDyn(6)
+    expect(dynNext:await()).to.equal(30)
+    expect(dynLookups).to.equal(1)
   end)
 end)

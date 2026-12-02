@@ -915,6 +915,13 @@ end
 
 -- chaining --------------------------------------------------------------------
 
+local function asCallable(fn)
+  if fn == nil or symbols.isSymbol(fn) then
+    return nil
+  end
+  return proto._resolveCallable(fn)
+end
+
 function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value)
   if parent then
     removeWaitDep(f, parent)
@@ -931,33 +938,37 @@ function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value
   end
   local runnerCo = coroutine.running()
   local ok, result
+  local passthrough = false
   do
     local _ <close> = acquireWaitGuard(f, runnerCo)
-    if scope then
-      ok, result = pcall(M.run, f._host, scope, handler, value)
+    local fn
+    if type(handler) == "function" then
+      ok, fn = true, handler
     else
-      ok, result = pcall(handler, value)
+      ok, fn = pcall(asCallable, handler)
+    end
+    if not ok then
+      result = fn
+    elseif fn == nil then
+      passthrough = true
+    elseif scope then
+      ok, result = pcall(M.run, f._host, scope, fn, value)
+    else
+      ok, result = pcall(fn, value)
     end
   end
-  if ok then
+  if passthrough then
+    settle(f, state, value)
+  elseif ok then
     resolveWith(f, result)
   else
     rejectWith(f, result)
   end
 end
 
-local function asCallable(fn)
-  if fn ~= nil and proto.callable(fn) and not symbols.isSymbol(fn) then
-    return fn
-  end
-  return nil
-end
-
 ---`then` is a Lua keyword, so it is spelled `next`.
 -- `next` without capturing: for the library's own bookkeeping reactions
 function Future:_next(onFulfilled, onRejected)
-  onFulfilled = asCallable(onFulfilled)
-  onRejected = asCallable(onRejected)
   local f = create(self._host)
   self._handled = true
   if self._state == PENDING then
@@ -972,8 +983,6 @@ end
 ---`then` is a Lua keyword, so it is spelled `next`. On a host with `capture`
 ---the handlers run in the execution context captured here.
 function Future:next(onFulfilled, onRejected)
-  onFulfilled = asCallable(onFulfilled)
-  onRejected = asCallable(onRejected)
   local host = self._host
   local scope = M.capture(host)
   local f = create(host)
@@ -996,7 +1005,6 @@ function Future:_catch(onRejected)
 end
 
 function Future:finally(onFinally)
-  onFinally = asCallable(onFinally)
   if onFinally == nil then
     return self:next(nil, nil)
   end
@@ -1005,11 +1013,16 @@ function Future:finally(onFinally)
   addWaitDep(out, self)
   local p = self:next(function(value)
     removeWaitDep(out, self)
+    local fn = asCallable(onFinally)
+    if fn == nil then
+      settle(out, FULFILLED, value)
+      return
+    end
     local runnerCo = coroutine.running()
     local res
     do
       local _ <close> = acquireWaitGuard(out, runnerCo)
-      res = Future.resolve(host, onFinally())
+      res = Future.resolve(host, fn())
     end
     addWaitDep(out, res)
     return res:_next(function()
@@ -1019,11 +1032,16 @@ function Future:finally(onFinally)
     end)
   end, function(reason)
     removeWaitDep(out, self)
+    local fn = asCallable(onFinally)
+    if fn == nil then
+      settle(out, REJECTED, reason)
+      return
+    end
     local runnerCo = coroutine.running()
     local res
     do
       local _ <close> = acquireWaitGuard(out, runnerCo)
-      res = Future.resolve(host, onFinally())
+      res = Future.resolve(host, fn())
     end
     addWaitDep(out, res)
     return res:_next(function()
