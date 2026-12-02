@@ -273,6 +273,18 @@ or nil; `dispose:await()` (= `await dispose` upstream) blocks until setup
 finishes and returns a plain disposer function; `dispose[cordis.Context.effect]`
 is the `EffectMeta` `{ label, children }`.
 
+Once cleanup has been requested, both `dispose()` and the function returned by
+`dispose:await()` return `nil` on subsequent calls. Save the first result if
+you need to wait for completion. Only the unloading fiber and an outer effect
+that collected either handle join a cleanup already in progress when they
+reach its slot. They do not replay an earlier failure. A user-written function
+that forwards to the handle makes a public call.
+
+Use `{ Future.resolve(host, off()), hold }` when aggregating with `Future.all`.
+A `nil` return leaves a hole in `{ off(), hold }`, so the aggregate can finish
+before `hold`. Cleanup must never wait for its owner's completion. Effects must
+never collect each other.
+
 `cordis.FiberState`: `PENDING = 0, LOADING = 1, ACTIVE = 2, FAILED = 3,
 DISPOSED = 4, UNLOADING = 5`. `cordis.CordisError` (`code`, `CordisError.Code`).
 
