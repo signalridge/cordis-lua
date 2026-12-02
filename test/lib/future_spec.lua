@@ -744,9 +744,10 @@ describe("Future regressions", function()
     expect(dynNext:await()).to.equal(30)
     expect(dynLookups).to.equal(1)
 
-    -- Context-enabled scheduling: dynamic apply lookup runs in captured scope and nonblockingly.
-    do
-      local sched = require("cordis.host.coroutine").new({ auto = true, contexts = true })
+    -- Context-enabled scheduling (both deferred & eager): dynamic apply lookup runs in captured
+    -- scope and nonblockingly, and spawned __future values are adopted at most once.
+    for _, eagerMode in ipairs({ false, true }) do
+      local sched = require("cordis.host.coroutine").new({ auto = true, contexts = true, eager = eagerMode })
       local chost = sched.host
       local seenCtx, seenCatchCtx
       local r1, r2, r3
@@ -813,6 +814,24 @@ describe("Future regressions", function()
           expect(r1:await()).to.equal(12)
           expect(r2:await()).to.equal("e:ok")
           expect(r3:await()).to.equal(8)
+
+          local futureCalls = 0
+          local thenable = setmetatable({}, {
+            __future = function(self)
+              futureCalls = futureCalls + 1
+              local fut = Future.withResolvers(chost)
+              F.fulfill(fut, futureCalls == 1 and self or 99)
+              return fut
+            end,
+          })
+          local futHandler = setmetatable({}, {
+            __call = function()
+              return thenable
+            end,
+          })
+          local adopted = Future.resolve(chost, 7):next(futHandler):await()
+          expect(rawequal(adopted, thenable)).to.equal(true)
+          expect(futureCalls).to.equal(1)
         end)
         assert(okDrive, driveErr)
       end)
@@ -865,6 +884,34 @@ describe("Future regressions", function()
         expect(Future.resolve(host, 7):next(falseCallable):await()).to.equal(21)
         expect(Future.resolve(host, 9):finally(falseCallable):await()).to.equal(9)
         expect(calls).to.equal(3)
+
+        -- Negative checks while false metatable is callable: unrelated non-callables stay non-callable.
+        local plain = {}
+        expect(proto.callable(plain)).to.equal(false)
+        expect(proto.callable(17)).to.equal(false)
+        expect(select(1, pcall(proto.apply, plain, plain, 7))).to.equal(false)
+        expect(select(1, pcall(proto.apply, 17, 17, 7))).to.equal(false)
+
+        -- Dynamic trap inside a false-valued __call chain resolves only once per Future step / apply.
+        local trapLookups = 0
+        local dynBoolTrap = proto.proxy(
+          {},
+          setmetatable({}, {
+            __index = function(_, k)
+              if k == "apply" then
+                trapLookups = trapLookups + 1
+                return function(_, _, _, _, v)
+                  return v + 1
+                end
+              end
+            end,
+          })
+        )
+        debug.setmetatable(false, { __call = dynBoolTrap })
+        expect(Future.resolve(host, 7):next(falseCallable):await()).to.equal(8)
+        expect(trapLookups).to.equal(1)
+        expect(proto.apply(falseCallable, falseCallable, 7)).to.equal(8)
+        expect(trapLookups).to.equal(2)
       end)
       debug.setmetatable(false, savedBoolMt)
       assert(okBool, boolErr)

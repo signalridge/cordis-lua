@@ -1204,7 +1204,7 @@ local function resolveCallableImpl(x, outerSelf, depth, seen, wantFn)
     return true
   end
   if outerSelf == nil then
-    if type(call) == "function" or call == false then
+    if type(call) == "function" then
       return x
     end
     return function(...)
@@ -1258,9 +1258,16 @@ local function apply(fn, self, ...)
     return fn(...)
   end
   local mt = getRawMetatable(fn)
-  local call = type(mt) == "table" and rawget(mt, "__call")
-  if call or (call == false and callable(false)) then
-    return call(self, ...)
+  if type(mt) == "table" then
+    local call = rawget(mt, "__call")
+    if call then
+      return call(self, ...)
+    elseif call == false then
+      local resolved = resolveCallableImpl(false, nil, 0, nil, true)
+      if resolved ~= nil then
+        return resolved(self, ...)
+      end
+    end
   end
   error("attempt to call a " .. type(fn) .. " value", 2)
 end

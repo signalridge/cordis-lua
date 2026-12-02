@@ -973,7 +973,7 @@ function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value
         if rawequal(v, PASSTHROUGH) then
           settle(f, state, value)
         else
-          resolveWith(f, v)
+          settle(f, FULFILLED, v)
         end
       end, function(err)
         removeWaitDep(f, result)
