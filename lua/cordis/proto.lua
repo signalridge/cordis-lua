@@ -1138,17 +1138,28 @@ local function getRawMetatable(x)
 end
 
 -- is `x` callable (function, or a table with a callable `__call` metamethod)?
-local function callableImpl(x, depth)
+local function callableImpl(x, depth, seen)
   if type(x) == "function" then
     return true
   end
-  if x == nil or depth > 16 then
+  if x == nil or type(x) ~= "table" and type(x) ~= "userdata" and type(x) ~= "thread" then
     return false
+  end
+  if depth >= 8 then
+    seen = seen or {}
+    if seen[x] then
+      return false
+    end
+    seen[x] = true
   end
   local s = state[x]
   if s then
     if s.handler then
-      return callableImpl(s.handler.apply, depth + 1) or callableImpl(s.target, depth + 1)
+      local trap = s.apply or s.handler.apply
+      if trap then
+        return callableImpl(trap, depth + 1, seen)
+      end
+      return callableImpl(s.target, depth + 1, seen)
     end
     local p = s.proto
     local ps = s.pstate
@@ -1156,14 +1167,14 @@ local function callableImpl(x, depth)
       p = ps.proto
       ps = ps.pstate
     end
-    return p ~= nil and callableImpl(p, depth + 1)
+    return p ~= nil and callableImpl(p, depth + 1, seen)
   end
   local mt = getRawMetatable(x)
-  return type(mt) == "table" and callableImpl(rawget(mt, "__call"), depth + 1)
+  return type(mt) == "table" and callableImpl(rawget(mt, "__call"), depth + 1, seen)
 end
 
 local function callable(x)
-  return callableImpl(x, 0)
+  return callableImpl(x, 0, nil)
 end
 M.callable = callable
 
@@ -1174,7 +1185,7 @@ local function apply(fn, self, ...)
   if s then
     local handler = s.handler
     if handler then
-      local trap = handler.apply
+      local trap = s.apply or handler.apply
       if trap then
         local ctx = s.context
         if ctx ~= nil then

@@ -20,12 +20,12 @@ local setmetatable = setmetatable
 
 local WEAK_KEYS = { __mode = "k" }
 
-local Symbol = symbols._Symbol
+local isSymbol = symbols.isSymbol
 local NULL = symbols.null
 
 local function isObject(value)
   local t = type(value)
-  return (t == "table" and not rawequal(getmetatable(value), Symbol) and not rawequal(value, NULL)) or t == "function"
+  return (t == "table" and not isSymbol(value) and not rawequal(value, NULL)) or t == "function"
 end
 M.isObject = isObject
 
@@ -520,12 +520,12 @@ local TRACEABLE_HANDLER = {
         if innerTracker == nil then
           innerTracker = classLookup(mt, TRACKER, innerValue)
         end
-      elseif not rawequal(mt, Symbol) and not rawequal(innerValue, NULL) then
+      elseif not isSymbol(innerValue) and not rawequal(innerValue, NULL) then
         innerTracker = get(innerValue, TRACKER, innerValue)
       end
       if innerTracker then
         return M.createTraceable(tc.useSite, innerValue, innerTracker)
-      elseif not tracker.noShadow and proto.callable(innerValue) and not rawequal(mt, Symbol) then
+      elseif not tracker.noShadow and proto.callable(innerValue) and not isSymbol(innerValue) then
         if isData and type(receiver) == "table" then
           return tcShadowMethod(tc, target, receiver, prop, innerValue)
         end

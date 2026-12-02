@@ -586,5 +586,72 @@ describe("Future regressions", function()
       end,
     })
     expect(Future.resolve(host, 4):next(applyProxy):await()).to.equal(14)
+
+    -- Deep acyclic proxy chain (> 16 hops) remains callable, while cyclic __call is rejected.
+    local deep = protectedTbl
+    for _ = 1, 20 do
+      deep = proto.proxy(deep, {})
+    end
+    expect(proto.callable(deep)).to.equal(true)
+    expect(proto.apply(deep, deep, 7)).to.equal(21)
+    expect(Future.resolve(host, 7):next(deep):await()).to.equal(21)
+
+    local cyclic = {}
+    setmetatable(cyclic, { __call = cyclic })
+    expect(proto.callable(cyclic)).to.equal(false)
+    expect(Future.resolve(host, 7):next(cyclic):await()).to.equal(7)
+
+    -- A protection marker referencing symbols._Symbol must not spoof symbols.isSymbol().
+    local symbols = require("cordis.symbols")
+    local symbolSpoof = setmetatable({}, {
+      __metatable = symbols._Symbol,
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    expect(symbols.isSymbol(symbolSpoof)).to.equal(false)
+    expect(proto.callable(symbolSpoof)).to.equal(true)
+    expect(Future.resolve(host, 7):next(symbolSpoof):await()).to.equal(21)
+
+    -- Invalid truthy apply traps are treated identically as non-callable instead of falling back to target.
+    local badTrap = proto.proxy(protectedTbl, { apply = 123 })
+    expect(proto.callable(badTrap)).to.equal(false)
+    expect(Future.resolve(host, 7):next(badTrap):await()).to.equal(7)
+    local badTrapBox = Future.reject(host, err)
+      :catch(badTrap)
+      :next(function()
+        return { unexpected = true }
+      end, function(e)
+        return { captured = e }
+      end)
+      :await()
+    expect(badTrapBox.captured).to.equal(err)
+
+    -- Contract check: proto.callable matches proto.apply behavior on callable vs non-callable objects.
+    expect(proto.callable(applyProxy)).to.equal(true)
+    expect(select(1, pcall(proto.apply, applyProxy, applyProxy, 4))).to.equal(true)
+    expect(proto.callable(disabledProxy)).to.equal(false)
+    expect(select(1, pcall(proto.apply, disabledProxy, disabledProxy, 4))).to.equal(false)
+
+    -- Fallback when debug is unavailable falls back to getmetatable() guard inspection.
+    local savedDebug = _G.debug
+    local okFallback, fallbackErr = pcall(function()
+      _G.debug = nil
+      expect(proto.callable(protectedStr)).to.equal(false)
+      expect(proto.callable(misleading)).to.equal(true)
+      expect(Future.resolve(host, 7):next(protectedStr):await()).to.equal(7)
+      expect(proto.apply(misleading, misleading, 7)).to.equal(999)
+      local rejected = Future.resolve(host, 7)
+        :next(misleading)
+        :next(function()
+          return false
+        end, function()
+          return true
+        end)
+        :await()
+      expect(rejected).to.equal(true)
+    end)
+    _G.debug = savedDebug
+    assert(okFallback, fallbackErr)
   end)
 end)
