@@ -659,7 +659,7 @@ function M.composeError(callback, getOuterStack)
       if type(reason) == "table" then
         annotate(reason, getOuterStack)
       end
-      error(reason, 0)
+      return future.Future.reject(result._host, reason)
     end)
   end
   return result

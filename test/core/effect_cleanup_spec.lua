@@ -390,4 +390,157 @@ describe("effect cleanup", function()
     expectRejected(late, setupErr)
     expect(inner()).to.equal(nil)
   end)
+
+  it("propagates setup failure to first off() after root:close() joined during setup", function()
+    local root = U.root()
+    local ready, openReady = Future.withResolvers(root.host)
+    local entered, openEntered = Future.withResolvers(root.host)
+    local setup, _, failSetup = Future.withResolvers(root.host)
+    local hold, resolveHold = Future.withResolvers(root.host)
+    local inner = root:effect(cordis.asyncIter(function(yield)
+      yield(function()
+        openEntered()
+        return hold
+      end)
+      openReady()
+      setup:await()
+    end))
+    ready:await()
+    local closing = root:close()
+    U.sleep(0)
+    expect(closing:state()).to.equal("pending")
+    local first = inner()
+    expect(inner()).to.equal(nil)
+    expect(first:state()).to.equal("pending")
+    local setupErr = {}
+    failSetup(setupErr)
+    entered:await()
+    expect(closing:state()).to.equal("pending")
+    expect(first:state()).to.equal("pending")
+    resolveHold()
+    closing:await()
+    U.sleep(0)
+    expect(closing:state()).to.equal("fulfilled")
+    expectRejected(first, setupErr)
+    expect(inner()).to.equal(nil)
+  end)
+
+  it("propagates setup failure to first off() after outer effect joined during setup", function()
+    local root = U.root()
+    local ready, openReady = Future.withResolvers(root.host)
+    local entered, openEntered = Future.withResolvers(root.host)
+    local setup, _, failSetup = Future.withResolvers(root.host)
+    local hold, resolveHold = Future.withResolvers(root.host)
+    local inner = root:effect(cordis.asyncIter(function(yield)
+      yield(function()
+        openEntered()
+        return hold
+      end)
+      openReady()
+      setup:await()
+    end))
+    ready:await()
+    local outer = root:effect(function()
+      return inner
+    end)
+    local owner = outer()
+    U.sleep(0)
+    expect(owner:state()).to.equal("pending")
+    local first = inner()
+    expect(inner()).to.equal(nil)
+    expect(first:state()).to.equal("pending")
+    local setupErr = {}
+    failSetup(setupErr)
+    entered:await()
+    expect(owner:state()).to.equal("pending")
+    expect(first:state()).to.equal("pending")
+    resolveHold()
+    U.sleep(0)
+    expect(owner:state()).to.equal("fulfilled")
+    expectRejected(first, setupErr)
+    expect(inner()).to.equal(nil)
+  end)
+
+  it("resolves first off() normally if setup succeeds after owner joined during setup", function()
+    local root = U.root()
+    local ready, openReady = Future.withResolvers(root.host)
+    local setup, resolveSetup = Future.withResolvers(root.host)
+    local hold, resolveHold = Future.withResolvers(root.host)
+    local inner = root:effect(cordis.asyncIter(function(yield)
+      yield(function()
+        return hold
+      end)
+      openReady()
+      setup:await()
+    end))
+    ready:await()
+    local outer = root:effect(function()
+      return inner
+    end)
+    local owner = outer()
+    U.sleep(0)
+    local first = inner()
+    expect(inner()).to.equal(nil)
+    resolveSetup()
+    U.sleep(0)
+    expect(owner:state()).to.equal("pending")
+    expect(first:state()).to.equal("pending")
+    resolveHold()
+    U.sleep(0)
+    expect(owner:state()).to.equal("fulfilled")
+    expect(first:state()).to.equal("fulfilled")
+    expect(first:await()).to.equal(nil)
+    expect(inner()).to.equal(nil)
+  end)
+
+  for _, case in ipairs({
+    { name = "nil", err = nil },
+    { name = "false", err = false },
+  }) do
+    it(
+      "preserves " .. case.name .. " setup failure identity across setup, rollback, and post-rollback off()",
+      function()
+        local function checkReason(f)
+          U.sleep(0)
+          expect(f:state()).to.equal("rejected")
+          local seen = {}
+          local ran = false
+          f:catch(function(e)
+            ran = true
+            seen = e
+          end)
+          U.sleep(0)
+          expect(ran).to.equal(true)
+          expect(seen).to.equal(case.err)
+        end
+
+        -- during setup (direct Future preserves nil without lua error() stringification)
+        do
+          local root = U.root()
+          local setup, _, failSetup = Future.withResolvers(root.host)
+          local off = root:effect(function()
+            return setup
+          end)
+          local first = off()
+          expect(off()).to.equal(nil)
+          failSetup(case.err)
+          checkReason(first)
+        end
+
+        -- after rollback
+        do
+          local root = U.root()
+          local setup, _, failSetup = Future.withResolvers(root.host)
+          local off = root:effect(function()
+            return setup
+          end)
+          failSetup(case.err)
+          U.sleep(0)
+          local late = off()
+          expect(off()).to.equal(nil)
+          checkReason(late)
+        end
+      end
+    )
+  end
 end)

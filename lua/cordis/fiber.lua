@@ -554,6 +554,7 @@ function Fiber:effect(execute, lbl)
   end
 
   local publicCalled = false
+  local setupPending = true
   local setupFailed = false
   local setupError = nil
   local function wrapPublic(completion)
@@ -595,7 +596,7 @@ function Fiber:effect(execute, lbl)
     if publicCalled then
       return nil
     end
-    if setupFailed then
+    if setupFailed or (setupPending and not runner.epoch and cleanup.inFlight) then
       publicCalled = true
       if cleanup.inFlight then
         return wrapPublic(cleanup.inFlight)
@@ -645,6 +646,7 @@ function Fiber:effect(execute, lbl)
   local ok, result = pcall(self._execute, self, runner)
   settingUp = false
   if not ok then
+    setupPending = false
     -- roll back what setup collected; an unload that started during setup
     -- waits for this rollback, whether or not it succeeds
     dispose()
@@ -656,7 +658,10 @@ function Fiber:effect(execute, lbl)
   -- disposer chain if it fails to settle cleanly.
   if task then
     task
-      :_catch(function(err)
+      :_next(function()
+        setupPending = false
+      end, function(err)
+        setupPending = false
         setupFailed = true
         setupError = err
         return dispose()
@@ -666,6 +671,8 @@ function Fiber:effect(execute, lbl)
           this.ctx.logger:error(e)
         end)
       end)
+  else
+    setupPending = false
   end
 
   if cleanup.inFlight and not started then

@@ -499,4 +499,45 @@ describe("Future regressions", function()
     expect(calls).to.equal(1)
     expect(finCalls).to.equal(1)
   end)
+
+  it("passes rejections through non-callable onRejected handlers unchanged", function()
+    local host = U.host()
+    local symbols = require("cordis.symbols")
+    local err = { code = "orig" }
+
+    for _, bad in ipairs({ {}, symbols.effect, false, 42, { __call = false } }) do
+      local f = Future.reject(host, err):_next(nil, bad)
+      local box = f:next(function()
+        return { unexpected = true }
+      end, function(e)
+        return { captured = e }
+      end):await()
+      expect(box.captured).to.equal(err)
+    end
+
+    local cErr = { code = "catch" }
+    local cBox = Future.reject(host, cErr)
+      :catch(false)
+      :next(function()
+        return { unexpected = true }
+      end, function(e)
+        return { captured = e }
+      end)
+      :await()
+    expect(cBox.captured).to.equal(cErr)
+  end)
+
+  it("invokes callable tables even with protected metatables and ignores non-callable __call", function()
+    local host = U.host()
+    local protected = setmetatable({}, {
+      __metatable = "locked",
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    expect(Future.resolve(host, 7):next(protected):await()).to.equal(21)
+
+    local disabled = setmetatable({}, { __call = false })
+    expect(Future.resolve(host, 9):next(disabled):await()).to.equal(9)
+  end)
 end)
