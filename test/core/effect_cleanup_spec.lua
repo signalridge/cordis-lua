@@ -497,50 +497,81 @@ describe("effect cleanup", function()
     { name = "nil", err = nil },
     { name = "false", err = false },
   }) do
-    it(
-      "preserves " .. case.name .. " setup failure identity across setup, rollback, and post-rollback off()",
-      function()
-        local function checkReason(f)
-          U.sleep(0)
-          expect(f:state()).to.equal("rejected")
-          local seen = {}
-          local ran = false
-          f:catch(function(e)
-            ran = true
-            seen = e
-          end)
-          U.sleep(0)
-          expect(ran).to.equal(true)
-          expect(seen).to.equal(case.err)
-        end
-
-        -- during setup (direct Future preserves nil without lua error() stringification)
-        do
-          local root = U.root()
-          local setup, _, failSetup = Future.withResolvers(root.host)
-          local off = root:effect(function()
-            return setup
-          end)
-          local first = off()
-          expect(off()).to.equal(nil)
-          failSetup(case.err)
-          checkReason(first)
-        end
-
-        -- after rollback
-        do
-          local root = U.root()
-          local setup, _, failSetup = Future.withResolvers(root.host)
-          local off = root:effect(function()
-            return setup
-          end)
-          failSetup(case.err)
-          U.sleep(0)
-          local late = off()
-          expect(off()).to.equal(nil)
-          checkReason(late)
-        end
+    it("preserves " .. case.name .. " setup failure identity during setup and post-rollback off()", function()
+      local function checkReason(f)
+        U.sleep(0)
+        expect(f:state()).to.equal("rejected")
+        local seen = {}
+        local ran = false
+        f:catch(function(e)
+          ran = true
+          seen = e
+        end)
+        U.sleep(0)
+        expect(ran).to.equal(true)
+        expect(seen).to.equal(case.err)
       end
-    )
+
+      -- during setup (direct Future preserves nil without lua error() stringification)
+      do
+        local root = U.root()
+        local setup, _, failSetup = Future.withResolvers(root.host)
+        local off = root:effect(function()
+          return setup
+        end)
+        local first = off()
+        expect(off()).to.equal(nil)
+        failSetup(case.err)
+        checkReason(first)
+      end
+
+      -- after rollback
+      do
+        local root = U.root()
+        local setup, _, failSetup = Future.withResolvers(root.host)
+        local off = root:effect(function()
+          return setup
+        end)
+        failSetup(case.err)
+        U.sleep(0)
+        local late = off()
+        expect(off()).to.equal(nil)
+        checkReason(late)
+      end
+    end)
   end
+
+  it("preserves false setup failure identity when off() is called during active rollback", function()
+    local root = U.root()
+    local ready, openReady = Future.withResolvers(root.host)
+    local entered, openEntered = Future.withResolvers(root.host)
+    local setup, _, failSetup = Future.withResolvers(root.host)
+    local hold, resolveHold = Future.withResolvers(root.host)
+    local inner = root:effect(cordis.asyncIter(function(yield)
+      yield(function()
+        openEntered()
+        return hold
+      end)
+      openReady()
+      setup:await()
+    end))
+    ready:await()
+    failSetup(false)
+    entered:await()
+    local first = inner()
+    expect(inner()).to.equal(nil)
+    expect(first:state()).to.equal("pending")
+    resolveHold()
+    U.sleep(0)
+    expect(first:state()).to.equal("rejected")
+    local seen = {}
+    local ran = false
+    first:catch(function(e)
+      ran = true
+      seen = e
+    end)
+    U.sleep(0)
+    expect(ran).to.equal(true)
+    expect(seen).to.equal(false)
+  end)
 end)

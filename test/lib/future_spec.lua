@@ -505,7 +505,7 @@ describe("Future regressions", function()
     local symbols = require("cordis.symbols")
     local err = { code = "orig" }
 
-    for _, bad in ipairs({ {}, symbols.effect, false, 42, { __call = false } }) do
+    for _, bad in ipairs({ {}, symbols.effect, false, 42 }) do
       local f = Future.reject(host, err):_next(nil, bad)
       local box = f:next(function()
         return { unexpected = true }
@@ -527,17 +527,64 @@ describe("Future regressions", function()
     expect(cBox.captured).to.equal(cErr)
   end)
 
-  it("invokes callable tables even with protected metatables and ignores non-callable __call", function()
+  it("classifies protected metatables, non-callable __call, and proto objects consistently", function()
     local host = U.host()
-    local protected = setmetatable({}, {
+    local proto = require("cordis.proto")
+
+    local protectedStr = setmetatable({}, {
       __metatable = "locked",
       __call = function(_, v)
         return v * 3
       end,
     })
-    expect(Future.resolve(host, 7):next(protected):await()).to.equal(21)
+    expect(Future.resolve(host, 7):next(protectedStr):await()).to.equal(21)
 
+    local protectedTbl = setmetatable({}, {
+      __metatable = {},
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    expect(Future.resolve(host, 7):next(protectedTbl):await()).to.equal(21)
+
+    local decoyCalls = 0
+    local misleading = setmetatable({}, {
+      __metatable = {
+        __call = function()
+          decoyCalls = decoyCalls + 1
+          return 999
+        end,
+      },
+    })
+    expect(Future.resolve(host, 7):next(misleading):await()).to.equal(7)
+    expect(decoyCalls).to.equal(0)
+
+    local err = { code = "keep" }
     local disabled = setmetatable({}, { __call = false })
-    expect(Future.resolve(host, 9):next(disabled):await()).to.equal(9)
+    local inherited = proto.create(disabled)
+    local disabledProxy = proto.proxy(disabled, {})
+
+    for _, h in ipairs({ misleading, disabled, inherited, disabledProxy }) do
+      expect(Future.resolve(host, 9):next(h):await()).to.equal(9)
+      local box = Future.reject(host, err)
+        :catch(h)
+        :next(function()
+          return { unexpected = true }
+        end, function(e)
+          return { captured = e }
+        end)
+        :await()
+      expect(box.captured).to.equal(err)
+    end
+
+    local callableProxy = proto.proxy(protectedTbl, {})
+    expect(Future.resolve(host, 4):next(callableProxy):await()).to.equal(12)
+
+    local applyProxy = proto.proxy({}, {
+      apply = function(_, _, v)
+        return v + 10
+      end,
+    })
+    expect(Future.resolve(host, 4):next(applyProxy):await()).to.equal(14)
   end)
 end)

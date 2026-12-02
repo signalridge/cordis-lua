@@ -50,6 +50,7 @@ Additional documentation-only behavioral differences against upstream (`8dbd5d31
 - `ctx:emit(cordis.null, ...)` does not treat the sentinel as an explicit empty receiver.
 - Service intercept merging copies inherited keys of a `cordis.proto` config.
 - A disposer returned (not yielded) by an effect iterator is ignored.
+- Callable tables with a `__metatable` guard rely on `debug.getmetatable` for handler detection; if an embedded host strips `debug`, they fall back to `getmetatable` and are treated as non-callable.
 
 Upstream bugs reproduced on purpose (faithful, not deviations): `ctx:mixin(source)`
 with a table source reads `ctx["[object Object]"]`, as JS converts the object

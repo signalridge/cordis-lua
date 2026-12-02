@@ -946,29 +946,8 @@ function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value
   end
 end
 
-local function isCallable(fn, depth)
-  if type(fn) == "function" then
-    return true
-  end
-  if fn == nil or symbols.isSymbol(fn) or depth > 16 then
-    return false
-  end
-  if proto._state[fn] then
-    return proto.callable(fn)
-  end
-  local mt = getmetatable(fn)
-  if mt ~= nil and type(mt) ~= "table" and debug and debug.getmetatable then
-    mt = debug.getmetatable(fn)
-  end
-  if type(mt) == "table" then
-    local call = rawget(mt, "__call")
-    return call ~= nil and isCallable(call, depth + 1)
-  end
-  return false
-end
-
 local function asCallable(fn)
-  if isCallable(fn, 0) then
+  if fn ~= nil and proto.callable(fn) and not symbols.isSymbol(fn) then
     return fn
   end
   return nil

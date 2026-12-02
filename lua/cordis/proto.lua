@@ -1130,15 +1130,25 @@ function M.proxyTarget(o)
   return s and s.target
 end
 
--- is `x` callable (function, or a table with `__call`)?
-local function callable(x)
+local function getRawMetatable(x)
+  if debug and debug.getmetatable then
+    return debug.getmetatable(x)
+  end
+  return getmetatable(x)
+end
+
+-- is `x` callable (function, or a table with a callable `__call` metamethod)?
+local function callableImpl(x, depth)
   if type(x) == "function" then
     return true
+  end
+  if x == nil or depth > 16 then
+    return false
   end
   local s = state[x]
   if s then
     if s.handler then
-      return s.handler.apply ~= nil or callable(s.target)
+      return callableImpl(s.handler.apply, depth + 1) or callableImpl(s.target, depth + 1)
     end
     local p = s.proto
     local ps = s.pstate
@@ -1146,10 +1156,14 @@ local function callable(x)
       p = ps.proto
       ps = ps.pstate
     end
-    return p ~= nil and callable(p)
+    return p ~= nil and callableImpl(p, depth + 1)
   end
-  local mt = getmetatable(x)
-  return type(mt) == "table" and rawget(mt, "__call") ~= nil
+  local mt = getRawMetatable(x)
+  return type(mt) == "table" and callableImpl(rawget(mt, "__call"), depth + 1)
+end
+
+local function callable(x)
+  return callableImpl(x, 0)
 end
 M.callable = callable
 
@@ -1185,7 +1199,7 @@ local function apply(fn, self, ...)
   if type(fn) == "function" then
     return fn(...)
   end
-  local mt = getmetatable(fn)
+  local mt = getRawMetatable(fn)
   local call = type(mt) == "table" and rawget(mt, "__call")
   if call then
     return call(self, ...)
