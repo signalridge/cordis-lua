@@ -922,6 +922,15 @@ local function asCallable(fn)
   return proto._resolveCallable(fn)
 end
 
+local PASSTHROUGH = {}
+local function resolveAndInvoke(handler, value)
+  local fn = asCallable(handler)
+  if fn == nil then
+    return PASSTHROUGH
+  end
+  return fn(value)
+end
+
 function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value)
   if parent then
     removeWaitDep(f, parent)
@@ -937,32 +946,46 @@ function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value
     return
   end
   local runnerCo = coroutine.running()
+  local isFn = type(handler) == "function"
+  local spawned = not isFn and scope ~= nil and drainers[runnerCo] ~= nil
   local ok, result
-  local passthrough = false
   do
     local _ <close> = acquireWaitGuard(f, runnerCo)
-    local fn
-    if type(handler) == "function" then
-      ok, fn = true, handler
-    else
-      ok, fn = pcall(asCallable, handler)
-    end
-    if not ok then
-      result = fn
-    elseif fn == nil then
-      passthrough = true
+    if isFn then
+      if scope then
+        ok, result = pcall(M.run, f._host, scope, handler, value)
+      else
+        ok, result = pcall(handler, value)
+      end
     elseif scope then
-      ok, result = pcall(M.run, f._host, scope, fn, value)
+      ok, result = pcall(M.run, f._host, scope, resolveAndInvoke, handler, value)
     else
-      ok, result = pcall(fn, value)
+      ok, result = pcall(resolveAndInvoke, handler, value)
     end
   end
-  if passthrough then
-    settle(f, state, value)
-  elseif ok then
-    resolveWith(f, result)
-  else
+  if not ok then
     rejectWith(f, result)
+  elseif not isFn then
+    if spawned and isFuture(result) then
+      addWaitDep(f, result)
+      result:_next(function(v)
+        removeWaitDep(f, result)
+        if rawequal(v, PASSTHROUGH) then
+          settle(f, state, value)
+        else
+          resolveWith(f, v)
+        end
+      end, function(err)
+        removeWaitDep(f, result)
+        rejectWith(f, err)
+      end)
+    elseif rawequal(result, PASSTHROUGH) then
+      settle(f, state, value)
+    else
+      resolveWith(f, result)
+    end
+  else
+    resolveWith(f, result)
   end
 end
 

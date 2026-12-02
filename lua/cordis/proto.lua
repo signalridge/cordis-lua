@@ -1137,20 +1137,23 @@ local function getRawMetatable(x)
   return getmetatable(x)
 end
 
+local NAN_KEY = {}
+
 -- resolve `x` to a direct Lua-callable value/wrapper (or `true`/`nil` when `wantFn` is false)
 local function resolveCallableImpl(x, outerSelf, depth, seen, wantFn)
   if type(x) == "function" then
     return x
   end
-  if x == nil or x ~= x then
+  if x == nil then
     return nil
   end
   if depth >= 8 then
     seen = seen or {}
-    if seen[x] then
+    local k = x ~= x and NAN_KEY or x
+    if seen[k] then
       return nil
     end
-    seen[x] = true
+    seen[k] = true
   end
   local s = state[x]
   if s then
@@ -1158,7 +1161,7 @@ local function resolveCallableImpl(x, outerSelf, depth, seen, wantFn)
       local trap = s.apply or s.handler.apply
       if trap then
         local fn = resolveCallableImpl(trap, nil, depth + 1, seen, wantFn)
-        if not fn then
+        if fn == nil then
           return nil
         end
         if not wantFn then
@@ -1194,14 +1197,14 @@ local function resolveCallableImpl(x, outerSelf, depth, seen, wantFn)
   end
   local call = rawget(mt, "__call")
   local fn = resolveCallableImpl(call, nil, depth + 1, seen, wantFn)
-  if not fn then
+  if fn == nil then
     return nil
   end
   if not wantFn then
     return true
   end
   if outerSelf == nil then
-    if type(call) == "function" then
+    if type(call) == "function" or call == false then
       return x
     end
     return function(...)
@@ -1256,7 +1259,7 @@ local function apply(fn, self, ...)
   end
   local mt = getRawMetatable(fn)
   local call = type(mt) == "table" and rawget(mt, "__call")
-  if call then
+  if call or (call == false and callable(false)) then
     return call(self, ...)
   end
   error("attempt to call a " .. type(fn) .. " value", 2)

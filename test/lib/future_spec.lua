@@ -505,7 +505,7 @@ describe("Future regressions", function()
     local symbols = require("cordis.symbols")
     local err = { code = "orig" }
 
-    for _, bad in ipairs({ {}, symbols.effect, false, 42 }) do
+    for _, bad in ipairs({ {}, symbols.symbols.effect, false, 42 }) do
       local f = Future.reject(host, err):_next(nil, bad)
       local box = f:next(function()
         return { unexpected = true }
@@ -743,5 +743,131 @@ describe("Future regressions", function()
     resolveDyn(6)
     expect(dynNext:await()).to.equal(30)
     expect(dynLookups).to.equal(1)
+
+    -- Context-enabled scheduling: dynamic apply lookup runs in captured scope and nonblockingly.
+    do
+      local sched = require("cordis.host.coroutine").new({ auto = true, contexts = true })
+      local chost = sched.host
+      local seenCtx, seenCatchCtx
+      local r1, r2, r3
+      local okCtx, errCtx = pcall(function()
+        F.enter(chost)
+        local p1, res1 = Future.withResolvers(chost)
+        local p2, _, rej2 = Future.withResolvers(chost)
+        local ctxTrap = proto.proxy(
+          {},
+          setmetatable({}, {
+            __index = function(_, k)
+              if k == "apply" then
+                seenCtx = sched.context()
+                return function(_, _, v)
+                  return v + 2
+                end
+              end
+            end,
+          })
+        )
+        local catchTrap = proto.proxy(
+          {},
+          setmetatable({}, {
+            __index = function(_, k)
+              if k == "apply" then
+                seenCatchCtx = sched.context()
+                return function(_, _, e)
+                  return e .. ":ok"
+                end
+              end
+            end,
+          })
+        )
+        local gate = chost.latch()
+        local p3, res3 = Future.withResolvers(chost)
+        local blockingTrap = proto.proxy(
+          {},
+          setmetatable({}, {
+            __index = function(_, k)
+              if k == "apply" then
+                gate:wait()
+                return function(_, _, v)
+                  return v + 1
+                end
+              end
+            end,
+          })
+        )
+        local okDrive, driveErr = sched.drive(function()
+          local subReady = chost.latch()
+          sched.spawnAs("subscriber", function()
+            r1 = p1:next(ctxTrap)
+            r2 = p2:catch(catchTrap)
+            r3 = p3:next(blockingTrap)
+            p3:_next(function()
+              gate:open()
+            end)
+            subReady:open()
+          end)
+          subReady:wait()
+          res1(10)
+          rej2("e")
+          res3(7)
+          expect(r1:await()).to.equal(12)
+          expect(r2:await()).to.equal("e:ok")
+          expect(r3:await()).to.equal(8)
+        end)
+        assert(okDrive, driveErr)
+      end)
+      F.enter(host)
+      assert(okCtx, errCtx)
+      expect(seenCtx).to.equal("subscriber")
+      expect(seenCatchCtx).to.equal("subscriber")
+    end
+
+    -- NaN as a callable proxy target uses numeric metatable cleanly.
+    do
+      local savedNumMt2 = debug.getmetatable(0)
+      local okNan, nanErr = pcall(function()
+        local finNan = 0
+        debug.setmetatable(0, {
+          __call = function(_, v)
+            if v == nil then
+              finNan = finNan + 1
+              return nil
+            end
+            return v * 3
+          end,
+        })
+        local nanProxy = proto.proxy(0 / 0, {})
+        expect(proto.callable(nanProxy)).to.equal(true)
+        expect(proto.apply(nanProxy, nanProxy, 7)).to.equal(21)
+        expect(Future.resolve(host, 7):next(nanProxy):await()).to.equal(21)
+        expect(Future.resolve(host, 7):finally(nanProxy):await()).to.equal(7)
+        expect(finNan).to.equal(1)
+      end)
+      debug.setmetatable(0, savedNumMt2)
+      assert(okNan, nanErr)
+    end
+
+    -- Callable `false` used as a __call metamethod works across proto & Future.
+    do
+      local savedBoolMt = debug.getmetatable(false)
+      local okBool, boolErr = pcall(function()
+        local calls = 0
+        debug.setmetatable(false, {
+          __call = function(_, _, v)
+            calls = calls + 1
+            return type(v) == "number" and v * 3 or calls
+          end,
+        })
+        local falseCallable = setmetatable({}, { __call = false })
+        expect(proto.callable(falseCallable)).to.equal(true)
+        expect(proto._resolveCallable(falseCallable) ~= nil).to.equal(true)
+        expect(proto.apply(falseCallable, falseCallable, 7)).to.equal(21)
+        expect(Future.resolve(host, 7):next(falseCallable):await()).to.equal(21)
+        expect(Future.resolve(host, 9):finally(falseCallable):await()).to.equal(9)
+        expect(calls).to.equal(3)
+      end)
+      debug.setmetatable(false, savedBoolMt)
+      assert(okBool, boolErr)
+    end
   end)
 end)
