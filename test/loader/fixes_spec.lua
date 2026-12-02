@@ -1066,4 +1066,148 @@ describe("loader P1 lifecycle fixes: #8, #12", function()
     expect(loader:expectFiber("1").state).to.equal(FiberState.ACTIVE)
     expect(seen).to.deep.equal({ 42, 42 })
   end)
+
+  it("joins in-flight fiber disposal on entry move during owner restart", function()
+    local L2 = require("cordis.loader")
+    local root, loader = T.setup()
+    root:provide("dep", {})
+    local gate, open = cordis.Future.withResolvers(root.host)
+    local entered, done, starts = false, false, 0
+
+    local FileTree = cordis.class("MoveRebuildTree", L2.EntryTree)
+    function FileTree:commit() end
+    function FileTree:import(name)
+      return loader:import(name)
+    end
+    loader.modules.filetree = FileTree
+    loader.modules.old = function(ctx)
+      starts = starts + 1
+      if starts == 1 then
+        ctx.fiber.parent:effect(function()
+          return function()
+            entered = true
+            return gate:next(function()
+              done = true
+            end)
+          end
+        end)
+      end
+    end
+    loader.modules.new = function()
+      starts = starts + 1
+    end
+
+    loader:create({ id = "f", name = "filetree" }):await()
+    loader:await():await()
+    local f = loader:resolve("f")
+    local sub = f.subtree
+    sub:create({ id = "x", name = "old", inject = { "dep" } }):await()
+    sub:await():await()
+
+    local restart = f.innerFiber:restart()
+    T.sleep(1)
+    expect(entered).to.equal(true)
+    expect(done).to.equal(false)
+
+    local opTask = loader:update("f:x", { name = "new" }, cordis.null)
+    local subWait = sub:await()
+    local allWait = loader:await()
+    T.sleep(1)
+    expect(opTask:state()).to.equal("pending")
+    expect(starts).to.equal(1)
+
+    open()
+    restart:await()
+    opTask:await()
+    subWait:await()
+    allWait:await()
+    expect(done).to.equal(true)
+    expect(starts).to.equal(2)
+  end)
+
+  it("keeps loader:await() pending for removed subtree entry until in-flight outer disposal settles", function()
+    local L2 = require("cordis.loader")
+    local root, loader = T.setup()
+    root:provide("dep", {})
+    local gate, open = cordis.Future.withResolvers(root.host)
+    local entered, done = false, false
+
+    local SubTree = cordis.class("RemovedSubTree", L2.EntryTree)
+    function SubTree:commit() end
+    function SubTree:import(name)
+      return loader:import(name)
+    end
+    loader.modules.subtree = SubTree
+    loader.modules.leaf = function() end
+
+    loader:create({ id = "x", name = "subtree", inject = { "dep" } }):await()
+    loader:await():await()
+    local x = loader:resolve("x")
+    x.subtree:create({ id = "y", name = "leaf" }):await()
+    x.subtree:await():await()
+    x.outerFiber.ctx:effect(function()
+      return function()
+        entered = true
+        return gate:next(function()
+          done = true
+        end)
+      end
+    end)
+
+    local shutdown = loader.root.ctx.fiber:dispose()
+    T.sleep(1)
+    expect(entered).to.equal(true)
+    expect(done).to.equal(false)
+
+    loader:remove("x")
+    local waiting = loader:await()
+    T.sleep(1)
+    expect(waiting:state()).to.equal("pending")
+
+    open()
+    shutdown:await()
+    waiting:await()
+    expect(done).to.equal(true)
+  end)
+
+  it("preserves public one-shot fiber:dispose() nil on repeat while entry/loader still join cleanup", function()
+    local root, loader = T.setup()
+    root:provide("dep", {})
+    local gate, open = cordis.Future.withResolvers(loader.ctx.host)
+    local entered, done = false, false
+
+    loader.modules.slow = function()
+      return function()
+        entered = true
+        return gate:next(function()
+          done = true
+        end)
+      end
+    end
+
+    loader:create({ id = "g", name = "@cordisjs/group", group = true, config = {} }):await()
+    loader:create({ id = "x", name = "slow", inject = { "dep" } }, "g"):await()
+    loader:await():await()
+    local x = loader:resolve("x")
+    local xf = x.outerFiber
+
+    loader:remove("g")
+    T.sleep(1)
+    expect(entered).to.equal(true)
+    expect(done).to.equal(false)
+
+    -- Group holder already consumed the public one-shot dispose(); repeat public dispose() returns nil,
+    -- whereas entry:dispose() and loader:await() internally join the in-flight cleanup.
+    expect(xf:dispose()).to.equal(nil)
+    local entryWait = x:dispose()
+    local loaderWait = loader:await()
+    T.sleep(1)
+    expect(entryWait:state()).to.equal("pending")
+    expect(loaderWait:state()).to.equal("pending")
+
+    open()
+    entryWait:await()
+    loaderWait:await()
+    expect(done).to.equal(true)
+  end)
 end)
