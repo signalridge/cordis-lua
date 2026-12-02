@@ -97,6 +97,8 @@ local function callDisposer(host, d)
   return future.call(host, d)
 end
 
+M._callDisposer = callDisposer
+
 -- an effect disposer: callable, awaitable, carries `[Context.effect]` meta
 local Disposer = { __name = "cordis.EffectDisposer" }
 Disposer.__index = Disposer

@@ -11,6 +11,7 @@ local isolate = require("cordis.loader.isolate")
 local treeModule = require("cordis.loader.tree")
 local proto = cordis.proto
 local Future = cordis.Future
+local callDisposer = require("cordis.fiber")._callDisposer
 
 local M = {}
 
@@ -463,7 +464,7 @@ end
 function Entry:_dispose(fiber)
   self._disposing = true
   local ok, result = pcall(function()
-    return fiber and fiber:dispose()
+    return fiber and callDisposer(self.ctx.host, fiber.dispose)
   end)
   self._disposing = false
   if not ok then

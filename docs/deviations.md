@@ -42,7 +42,9 @@ Confirmed upstream defects fixed in `cordis-lua` (not fixed at the aligned
 When aggregating cleanups, use `{ Future.resolve(host, off()), hold }`. A
 `nil` return leaves a hole in `{ off(), hold }` and the aggregate can finish
 before `hold`. A cleanup must never wait for its owner's completion, and
-effects must never collect each other.
+effects must never collect each other. Disposing an ancestor fiber that
+consumes a service provided by one of its descendants stays pending, matching
+upstream.
 
 Additional documentation-only behavioral differences against upstream (`8dbd5d31`):
 
