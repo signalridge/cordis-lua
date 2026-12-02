@@ -23,7 +23,6 @@ local traceables = trace._traceables
 local classes = classlib._classes
 local classLookup = classlib.lookup
 local classHasGetters = classlib._hasGetters
-local Symbol = symbols._Symbol
 
 proto._watchKey(S.shadow, 1)
 proto._watchKey(S.receiver, 2)
@@ -1183,7 +1182,7 @@ function ReflectService:mixin(source, mixins)
           end
           local mixin = receiver and trace.withProps(receiver, service) or service
           local value = get(service, propKey, mixin)
-          if not proto.callable(value) or rawequal(getmetatable(value), Symbol) then
+          if not proto.callable(value) or symbols.isSymbol(value) then
             return value
           end
           -- bound method: the receiver passed by the caller is replaced; reuse per

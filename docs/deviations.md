@@ -44,6 +44,14 @@ When aggregating cleanups, use `{ Future.resolve(host, off()), hold }`. A
 before `hold`. A cleanup must never wait for its owner's completion, and
 effects must never collect each other.
 
+Additional documentation-only behavioral differences against upstream (`8dbd5d31`):
+
+- `fiber.inject` is read-only after resolution. Runtime edits do not update the injection index, and fibers migrated by one `replace()` share the resolved table.
+- `ctx:emit(cordis.null, ...)` does not treat the sentinel as an explicit empty receiver.
+- Service intercept merging copies inherited keys of a `cordis.proto` config.
+- A disposer returned (not yielded) by an effect iterator is ignored.
+- Callable tables with a `__metatable` guard rely on `debug.getmetatable` for handler detection and proxy invocation; if an embedded host strips `debug`, `proto.callable` and `proto.apply` fall back to `getmetatable`, so protected metatables are inspected through their guard value (a non-table guard or a table guard without `__call` hides callability, while a table guard carrying a callable `__call` is treated as callable).
+
 Upstream bugs reproduced on purpose (faithful, not deviations): `ctx:mixin(source)`
 with a table source reads `ctx["[object Object]"]`, as JS converts the object
 to a property key (`reflect.ts:286-289`).

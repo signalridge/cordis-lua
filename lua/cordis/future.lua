@@ -4,6 +4,9 @@
 -- never run synchronously inside `resolve` / `reject`: they are queued on a
 -- per-host job queue that is drained by a host task, like JS microtasks.
 -- `await` blocks the current host task; it must be called inside a task.
+local proto = require("cordis.proto")
+local symbols = require("cordis.symbols")
+
 local M = {}
 
 local PENDING, FULFILLED, REJECTED = 0, 1, 2
@@ -912,6 +915,22 @@ end
 
 -- chaining --------------------------------------------------------------------
 
+local function asCallable(fn)
+  if fn == nil or symbols.isSymbol(fn) then
+    return nil
+  end
+  return proto._resolveCallable(fn)
+end
+
+local PASSTHROUGH = {}
+local function resolveAndInvoke(handler, value)
+  local fn = asCallable(handler)
+  if fn == nil then
+    return PASSTHROUGH
+  end
+  return fn(value)
+end
+
 function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value)
   if parent then
     removeWaitDep(f, parent)
@@ -927,19 +946,46 @@ function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value
     return
   end
   local runnerCo = coroutine.running()
+  local isFn = type(handler) == "function"
+  local spawned = not isFn and scope ~= nil and drainers[runnerCo] ~= nil
   local ok, result
   do
     local _ <close> = acquireWaitGuard(f, runnerCo)
-    if scope then
-      ok, result = pcall(M.run, f._host, scope, handler, value)
+    if isFn then
+      if scope then
+        ok, result = pcall(M.run, f._host, scope, handler, value)
+      else
+        ok, result = pcall(handler, value)
+      end
+    elseif scope then
+      ok, result = pcall(M.run, f._host, scope, resolveAndInvoke, handler, value)
     else
-      ok, result = pcall(handler, value)
+      ok, result = pcall(resolveAndInvoke, handler, value)
     end
   end
-  if ok then
-    resolveWith(f, result)
-  else
+  if not ok then
     rejectWith(f, result)
+  elseif not isFn then
+    if spawned and isFuture(result) then
+      addWaitDep(f, result)
+      result:_next(function(v)
+        removeWaitDep(f, result)
+        if rawequal(v, PASSTHROUGH) then
+          settle(f, state, value)
+        else
+          settle(f, FULFILLED, v)
+        end
+      end, function(err)
+        removeWaitDep(f, result)
+        rejectWith(f, err)
+      end)
+    elseif rawequal(result, PASSTHROUGH) then
+      settle(f, state, value)
+    else
+      resolveWith(f, result)
+    end
+  else
+    resolveWith(f, result)
   end
 end
 
@@ -990,11 +1036,16 @@ function Future:finally(onFinally)
   addWaitDep(out, self)
   local p = self:next(function(value)
     removeWaitDep(out, self)
+    local fn = asCallable(onFinally)
+    if fn == nil then
+      settle(out, FULFILLED, value)
+      return
+    end
     local runnerCo = coroutine.running()
     local res
     do
       local _ <close> = acquireWaitGuard(out, runnerCo)
-      res = Future.resolve(host, onFinally())
+      res = Future.resolve(host, fn())
     end
     addWaitDep(out, res)
     return res:_next(function()
@@ -1004,11 +1055,16 @@ function Future:finally(onFinally)
     end)
   end, function(reason)
     removeWaitDep(out, self)
+    local fn = asCallable(onFinally)
+    if fn == nil then
+      settle(out, REJECTED, reason)
+      return
+    end
     local runnerCo = coroutine.running()
     local res
     do
       local _ <close> = acquireWaitGuard(out, runnerCo)
-      res = Future.resolve(host, onFinally())
+      res = Future.resolve(host, fn())
     end
     addWaitDep(out, res)
     return res:_next(function()

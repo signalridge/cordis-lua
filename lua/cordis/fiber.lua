@@ -91,8 +91,8 @@ end
 
 local function callDisposer(host, d)
   local cleanup = cleanups[d]
-  if cleanup and cleanup.inFlight then
-    return cleanup.inFlight
+  if cleanup then
+    return cleanup.join()
   end
   return future.call(host, d)
 end
@@ -553,8 +553,33 @@ function Fiber:effect(execute, lbl)
     return completion
   end
 
+  local publicCalled = false
+  local setupPending = true
+  local setupFailed = false
+  local setupError = nil
+  local function wrapPublic(completion)
+    local f, resolvePublic, rejectPublic = Future.withResolvers(host)
+    completion:_next(function(v)
+      if setupFailed then
+        rejectPublic(setupError)
+      else
+        resolvePublic(v)
+      end
+    end, function(e)
+      if setupFailed then
+        rejectPublic(setupError)
+      else
+        rejectPublic(e)
+      end
+    end)
+    return f
+  end
+
   rawset(wrapper, S.effect, meta)
-  cleanup.request = function()
+  cleanup.join = function()
+    if cleanup.inFlight then
+      return cleanup.inFlight
+    end
     if not runner.epoch then
       return nil
     end
@@ -567,10 +592,45 @@ function Fiber:effect(execute, lbl)
     end
     return dispose()
   end
-  local function disposeAsync()
+  cleanup.request = function()
+    if publicCalled then
+      return nil
+    end
+    if setupFailed or (setupPending and not runner.epoch and cleanup.inFlight) then
+      publicCalled = true
+      if cleanup.inFlight then
+        return wrapPublic(cleanup.inFlight)
+      end
+      return Future.reject(host, setupError)
+    end
     if not runner.epoch then
       return nil
     end
+    publicCalled = true
+    runner.epoch = false
+    if settingUp then
+      return wrapPublic(reserve())
+    end
+    if task then
+      return wrapPublic(afterTask())
+    end
+    return dispose()
+  end
+  local function disposeAsync()
+    if publicCalled then
+      return nil
+    end
+    if setupFailed then
+      publicCalled = true
+      if cleanup.inFlight then
+        return wrapPublic(cleanup.inFlight)
+      end
+      return Future.reject(host, setupError)
+    end
+    if not runner.epoch then
+      return nil
+    end
+    publicCalled = true
     return dispose()
   end
   cleanups[wrapper], cleanups[disposeAsync] = cleanup, cleanup
@@ -586,6 +646,7 @@ function Fiber:effect(execute, lbl)
   local ok, result = pcall(self._execute, self, runner)
   settingUp = false
   if not ok then
+    setupPending = false
     -- roll back what setup collected; an unload that started during setup
     -- waits for this rollback, whether or not it succeeds
     dispose()
@@ -596,11 +657,22 @@ function Fiber:effect(execute, lbl)
   -- prevent unhandled rejection — both from `task` itself and from the
   -- disposer chain if it fails to settle cleanly.
   if task then
-    task:_catch(dispose):_catch(function(e)
-      pcall(function()
-        this.ctx.logger:error(e)
+    task
+      :_next(function()
+        setupPending = false
+      end, function(err)
+        setupPending = false
+        setupFailed = true
+        setupError = err
+        return dispose()
       end)
-    end)
+      :_catch(function(e)
+        pcall(function()
+          this.ctx.logger:error(e)
+        end)
+      end)
+  else
+    setupPending = false
   end
 
   if cleanup.inFlight and not started then

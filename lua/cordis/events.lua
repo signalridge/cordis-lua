@@ -13,7 +13,7 @@ local M = {}
 local EMPTY = {}
 local type = type
 local getmetatable = getmetatable
-local Symbol = symbols._Symbol
+local isSymbol = symbols.isSymbol
 local NULL = symbols.null
 local FILTER = S.filter
 local protoGetWatched = proto._getWatched
@@ -113,7 +113,7 @@ local function isThisArg(x)
   if t == "function" then
     return true
   end
-  return t == "table" and not rawequal(getmetatable(x), Symbol) and not rawequal(x, NULL)
+  return t == "table" and not isSymbol(x) and not rawequal(x, NULL)
 end
 
 local function getSnapshot(self, name, bucket)
