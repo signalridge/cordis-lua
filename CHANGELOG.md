@@ -5,6 +5,13 @@ All notable changes to cordis-lua will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2](https://github.com/signalridge/cordis-lua/compare/v1.0.1...v1.0.2) (2026-12-02)
+
+
+### Bug Fixes
+
+* **loader:** join in-flight fiber disposal in Entry:_dispose ([#47](https://github.com/signalridge/cordis-lua/issues/47)) ([11a73f9](https://github.com/signalridge/cordis-lua/commit/11a73f9ffcfe524b9aa0896be99e5e014b5240a8))
+
 ## [1.0.1](https://github.com/signalridge/cordis-lua/compare/v1.0.0...v1.0.1) (2026-12-02)
 
 
