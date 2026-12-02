@@ -73,12 +73,15 @@ end
 local Fiber = class("Fiber")
 M.Fiber = Fiber
 
+-- Both public handles identify the same cleanup for framework-owned calls.
+local cleanups = setmetatable({}, { __mode = "k" })
+
 -- a user disposer runs in the execution context it was collected
 -- in. Each registration gets its own entry (a library-internal closure over the
 -- disposer and that scope), so one function collected from two contexts keeps
 -- both. Library disposers (effect wrappers, internal closures) are kept as is.
 local function remember(host, scope, d)
-  if scope == nil or rawequal(getmetatable(d), M.Disposer) or future.isInternal(d) then
+  if scope == nil or cleanups[d] or future.isInternal(d) then
     return d
   end
   return future.internal(function()
@@ -87,6 +90,10 @@ local function remember(host, scope, d)
 end
 
 local function callDisposer(host, d)
+  local cleanup = cleanups[d]
+  if cleanup and cleanup.inFlight then
+    return cleanup.inFlight
+  end
   return future.call(host, d)
 end
 
@@ -94,16 +101,16 @@ end
 local Disposer = { __name = "cordis.EffectDisposer" }
 Disposer.__index = Disposer
 function Disposer:__call()
-  return self._dispose()
+  return cleanups[self].request()
 end
 function Disposer:await()
-  return self._future():await()
+  return cleanups[self].setup():await()
 end
 Disposer.__await = Disposer.await
 -- `await dispose` / adoption by a Future: settles once setup finished, with
 -- a plain disposer function
 function Disposer.__future(self)
-  return self._future()
+  return cleanups[self].setup()
 end
 M.Disposer = Disposer
 
@@ -418,27 +425,34 @@ function Fiber:effect(execute, lbl)
   local host = self.ctx.host
 
   local disposables = {}
-  local unregister
-  -- a cleanup in progress; the wrapper stays registered until it
-  -- settles, so an unload of the fiber joins it instead of skipping it
-  local inFlight
-  local function remove()
-    if unregister then
-      unregister()
-      unregister = nil
+  local wrapper = setmetatable({}, Disposer)
+  local cleanup = { wrapper = wrapper }
+  local unregister, runner
+  local resolveCompletion, rejectCompletion
+  local started = false
+  local function reserve()
+    if not cleanup.inFlight then
+      cleanup.inFlight, resolveCompletion, rejectCompletion = Future.withResolvers(host)
     end
+    return cleanup.inFlight
+  end
+  local function finish(ok, reason)
+    local settle = ok and resolveCompletion or rejectCompletion
+    unregister()
+    unregister = nil
+    cleanup.inFlight, resolveCompletion, rejectCompletion = nil, nil, nil
+    settle(reason)
   end
   local function dispose()
+    -- Rollback and a request made during setup can both arrive here.
+    if started then
+      return cleanup.inFlight
+    end
+    started = true
+    runner.epoch = false
+    local barrier = reserve()
     local list = disposables
     disposables = {}
-    if #list == 0 then
-      remove()
-      return nil
-    end
-    -- publish a joinable completion before invoking any user disposer so a
-    -- concurrent unload joins even a synchronously blocking (latch:wait) disposer
-    local barrier, resolveBarrier, rejectBarrier = Future.withResolvers(host)
-    inFlight = barrier
     local task
     local errCount, firstErr, errs = 0, nil, nil
     local function recordError(e)
@@ -477,35 +491,23 @@ function Fiber:effect(execute, lbl)
       return errors.AggregateError.new(errs, "one or more disposers failed")
     end
     if not task then
-      remove()
-      if inFlight == barrier then
-        inFlight = nil
-      end
       if errCount > 0 then
         local e = collectedError()
-        rejectBarrier(e)
+        finish(false, e)
         error(e, 0)
       end
-      resolveBarrier(nil)
+      finish(true)
       return nil
     end
     task:_next(function()
-      remove()
-      if inFlight == barrier then
-        inFlight = nil
-      end
       if errCount > 0 then
-        rejectBarrier(collectedError())
+        finish(false, collectedError())
       else
-        resolveBarrier(nil)
+        finish(true)
       end
     end, function(reason)
       recordError(reason)
-      remove()
-      if inFlight == barrier then
-        inFlight = nil
-      end
-      rejectBarrier(collectedError())
+      finish(false, collectedError())
     end)
     return barrier
   end
@@ -513,13 +515,20 @@ function Fiber:effect(execute, lbl)
   local meta = { label = lbl, children = {} }
   -- disposers collected by this effect run in this context
   local scope = future.capture(host)
-  local runner = {
+  runner = {
     execute = function()
       return future.call(host, execute)
     end,
     epoch = true,
     scope = scope,
     collect = function(d)
+      local child = cleanups[d]
+      if child == cleanup then
+        return
+      end
+      if child and not rawequal(child.wrapper, d) then
+        this._disposables:delete(child.wrapper)
+      end
       disposables[#disposables + 1] = remember(host, scope, d)
       this._disposables:delete(d)
       local m
@@ -537,53 +546,20 @@ function Fiber:effect(execute, lbl)
 
   local task
   local settingUp = true
-  local deferredResolve, deferredReject, deferredFuture -- a dispose requested while setup is still running
-  local cleanupTask
-
-  local function ensureCleanup()
-    if cleanupTask then
-      return cleanupTask
-    end
-    local ok, res = pcall(dispose)
-    if not ok then
-      cleanupTask = Future.reject(host, res)
-    elseif res then
-      cleanupTask = res
-    else
-      cleanupTask = Future.resolve(host, nil)
-    end
-    return cleanupTask
-  end
-
   local function afterTask()
-    local pending
-    pending = task:_next(ensureCleanup, ensureCleanup):_next(function(v)
-      if inFlight == pending then
-        inFlight = nil
-      end
-      return v
-    end, function(e)
-      if inFlight == pending then
-        inFlight = nil
-      end
-      error(e, 0)
-    end)
-    inFlight = pending
-    return pending
+    local completion = reserve()
+    task:_next(dispose, dispose)
+    return completion
   end
 
-  local wrapper = setmetatable({}, Disposer)
   rawset(wrapper, S.effect, meta)
-  wrapper._dispose = function()
+  cleanup.request = function()
     if not runner.epoch then
-      return inFlight
+      return nil
     end
     runner.epoch = false
     if settingUp then
-      local f, resolve, reject = Future.withResolvers(host)
-      deferredResolve, deferredReject, deferredFuture = resolve, reject, f
-      inFlight = f
-      return f
+      return reserve()
     end
     if task then
       return afterTask()
@@ -592,12 +568,12 @@ function Fiber:effect(execute, lbl)
   end
   local function disposeAsync()
     if not runner.epoch then
-      return inFlight
+      return nil
     end
-    runner.epoch = false
     return dispose()
   end
-  wrapper._future = function()
+  cleanups[wrapper], cleanups[disposeAsync] = cleanup, cleanup
+  cleanup.setup = function()
     return Future.resolve(host, task):_next(function()
       return disposeAsync
     end)
@@ -611,19 +587,7 @@ function Fiber:effect(execute, lbl)
   if not ok then
     -- roll back what setup collected; an unload that started during setup
     -- waits for this rollback, whether or not it succeeds
-    local resolveDeferred = deferredResolve
-    local savedFuture = deferredFuture
-    deferredResolve, deferredReject, deferredFuture = nil, nil, nil
-    local okRollback, rollback = pcall(dispose)
-    if inFlight == savedFuture then
-      inFlight = nil
-    end
-    if resolveDeferred then
-      resolveDeferred(okRollback and rollback or nil)
-    end
-    if not okRollback then
-      error(rollback, 0)
-    end
+    dispose()
     error(result, 0)
   end
   task = result
@@ -631,33 +595,19 @@ function Fiber:effect(execute, lbl)
   -- prevent unhandled rejection — both from `task` itself and from the
   -- disposer chain if it fails to settle cleanly.
   if task then
-    task
-      :_catch(function()
-        return ensureCleanup()
+    task:_catch(dispose):_catch(function(e)
+      pcall(function()
+        this.ctx.logger:error(e)
       end)
-      :_catch(function(e)
-        pcall(function()
-          this.ctx.logger:error(e)
-        end)
-      end)
+    end)
   end
 
-  if deferredResolve then
-    local resolveDeferred, rejectDeferred = deferredResolve, deferredReject
-    local savedFuture = deferredFuture
-    deferredResolve, deferredReject, deferredFuture = nil, nil, nil
+  if cleanup.inFlight and not started then
     if task then
-      resolveDeferred(afterTask())
+      afterTask()
     else
-      local okDispose, res = pcall(dispose)
-      if inFlight == savedFuture then
-        inFlight = nil
-      end
-      if okDispose then
-        resolveDeferred(res)
-      else
-        rejectDeferred(res)
-      end
+      -- A disposal request during setup already owns the completion.
+      pcall(dispose)
     end
   end
   return wrapper
@@ -789,43 +739,53 @@ function Fiber:_updateState(callback)
 end
 
 function Fiber:_checkImpl(name)
-  if self.uid == nil or not self._store then
+  local store = self._store
+  if self.uid == nil or not store then
     return
   end
+  self._checkSeq = self._checkSeq or {}
+  local seq = (self._checkSeq[name] or 0) + 1
+  self._checkSeq[name] = seq
+  local function stale()
+    return self.uid == nil or not rawequal(self._store, store) or self._checkSeq[name] ~= seq
+  end
   local impl = self.ctx.reflect:getImpl(name, true)
+  if stale() then
+    return
+  end
   if not impl then
-    return proto.delete(self._store, name)
+    return proto.delete(store, name)
   end
   if impl.check then
-    self._checkSeq = self._checkSeq or {}
-    local seq = (self._checkSeq[name] or 0) + 1
-    self._checkSeq[name] = seq
     local ok, passed =
       pcall(future.runSync, impl.ctx.host, impl.scope, impl.check, trace.getTraceable(self.ctx, impl.value))
-    if self.uid == nil or not self._store or self._checkSeq[name] ~= seq then
+    if stale() then
       return
     end
     if not ok then
       pcall(function()
         impl.ctx.logger:error(passed)
       end)
-      if self.uid == nil or not self._store then
+      if stale() then
         return
       end
-      return proto.delete(self._store, name)
+      return proto.delete(store, name)
     end
     if not passed then
-      return proto.delete(self._store, name)
+      return proto.delete(store, name)
     end
     local current = self.ctx.reflect:getImpl(name, true)
+    if stale() then
+      return
+    end
     if current ~= impl then
       if not current then
-        return proto.delete(self._store, name)
+        return proto.delete(store, name)
       end
       return self:_checkImpl(name)
     end
   end
-  self._store[name] = impl
+  store[name] = impl
 end
 
 function Fiber:_replace(runtime, inject)
@@ -851,6 +811,7 @@ function Fiber:_replace(runtime, inject)
     return
   end
   self._store = proto.create(nil)
+  self._checkSeq = nil
   for _, name in ipairs(proto.ownKeys(self.inject)) do
     self:_checkImpl(name)
   end

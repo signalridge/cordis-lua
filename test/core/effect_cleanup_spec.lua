@@ -1,0 +1,267 @@
+local cordis = require("cordis")
+local U = require("kit.util")
+local spy = require("kit.spy")
+local Future = cordis.Future
+
+local function expectRejected(task, reason)
+  expect(task:state()).to.equal("rejected")
+  local ok, err = pcall(task.await, task)
+  expect(ok).to.equal(false)
+  expect(rawequal(err, reason)).to.equal(true)
+end
+
+local function effectWithCleanup(root, callback)
+  local cleanup = spy.fn(callback)
+  local off = root:effect(function()
+    return cleanup
+  end)
+  return off, cleanup
+end
+
+describe("effect cleanup", function()
+  it("returns nil when a synchronous disposer calls itself", function()
+    local off, cleanup
+    off, cleanup = effectWithCleanup(U.root(), function()
+      return off()
+    end)
+    expect(off()).to.equal(nil)
+    expect(#cleanup.calls).to.equal(1)
+  end)
+
+  it("can await a repeat call inside an async disposer", function()
+    local hold, open = Future.withResolvers(U.host())
+    local calls = 0
+    local off
+    off = U.root():effect(function()
+      return cordis.async(function()
+        cordis.await(off())
+        calls = calls + 1
+        hold:await()
+      end)
+    end)
+    local first = off()
+    U.sleep(0)
+    expect(first:state()).to.equal("pending")
+    expect(calls).to.equal(1)
+    open()
+    first:await()
+    expect(calls).to.equal(1)
+  end)
+
+  local function combinedCleanup(kind, root, repeatOff, hold, trigger)
+    if kind == "all" then
+      return function()
+        return Future.all(root.host, { Future.resolve(root.host, repeatOff()), hold })
+      end
+    elseif kind == "serial" then
+      root:on("cleanup", repeatOff)
+      root:on("cleanup", function()
+        return hold
+      end)
+      return function()
+        return root:serial("cleanup")
+      end
+    end
+    -- Build the next/finally chain before disposal starts.
+    local chain = trigger[kind](trigger, repeatOff)
+    return function()
+      return chain:next(function()
+        return hold
+      end)
+    end
+  end
+
+  for _, kind in ipairs({ "all", "next", "finally", "serial" }) do
+    for _, outcome in ipairs({ "fulfills", "rejects" }) do
+      it(kind .. " " .. outcome .. " after the independent gate settles", function()
+        local root = U.root()
+        local hold, open, reject = Future.withResolvers(root.host)
+        local trigger, start = Future.withResolvers(root.host)
+        local off, cleanup
+        local repeatOff = spy.fn(function()
+          return off()
+        end)
+        off, cleanup = effectWithCleanup(root, combinedCleanup(kind, root, repeatOff, hold, trigger))
+        local first = off()
+        start()
+        U.sleep(0)
+        expect(first:state()).to.equal("pending")
+        if outcome == "rejects" then
+          local reason = {}
+          reject(reason)
+          U.sleep(0)
+          expectRejected(first, reason)
+        else
+          open()
+          U.sleep(0)
+          expect(first:state()).to.equal("fulfilled")
+        end
+        expect(#cleanup.calls).to.equal(1)
+        expect(#repeatOff.calls).to.equal(1)
+      end)
+    end
+  end
+
+  for _, order in ipairs({ "inner first", "outer first" }) do
+    it("joins the inner cleanup when it calls the outer disposer, " .. order, function()
+      local root = U.root()
+      local gate, enter = Future.withResolvers(root.host)
+      local hold, _, reject = Future.withResolvers(root.host)
+      local outer
+      local inner, cleanup = effectWithCleanup(root, function()
+        return gate:next(function()
+          expect(outer()).to.equal(nil)
+          return hold
+        end)
+      end)
+      outer = root:effect(function()
+        return inner
+      end)
+      local first
+      if order == "inner first" then
+        first = inner()
+      end
+      local owner = outer()
+      expect(inner()).to.equal(nil)
+      enter()
+      U.sleep(0)
+      expect(owner:state()).to.equal("pending")
+      local reason = {}
+      reject(reason)
+      U.sleep(0)
+      expectRejected(owner, reason)
+      if order == "inner first" then
+        expectRejected(first, reason)
+      end
+      expect(#cleanup.calls).to.equal(1)
+    end)
+  end
+
+  for _, setup in ipairs({ "explicit await", "async return" }) do
+    it("collects the same cleanup through " .. setup, function()
+      local root = U.root()
+      local hold, _, reject = Future.withResolvers(root.host)
+      local inner, cleanup = effectWithCleanup(root, function()
+        return hold
+      end)
+      local outer
+      if setup == "explicit await" then
+        local alias = inner:await()
+        outer = root:effect(function()
+          return alias
+        end)
+      else
+        outer = root:effect(cordis.async(function()
+          return inner
+        end))
+      end
+      outer:await()
+      expect(#root.fiber:getEffects()).to.equal(1)
+      local first = inner()
+      local owner = outer()
+      U.sleep(0)
+      expect(owner:state()).to.equal("pending")
+      local reason = {}
+      reject(reason)
+      U.sleep(0)
+      expectRejected(first, reason)
+      expectRejected(owner, reason)
+      expect(#cleanup.calls).to.equal(1)
+    end)
+  end
+
+  it("treats a forwarding closure as a public call", function()
+    local root = U.root()
+    local hold, _, reject = Future.withResolvers(root.host)
+    local inner, cleanup = effectWithCleanup(root, function()
+      return hold
+    end)
+    local outer = root:effect(function()
+      return function()
+        return inner()
+      end
+    end)
+    local first = inner()
+    cordis.await(outer())
+    expect(first:state()).to.equal("pending")
+    local reason = {}
+    reject(reason)
+    U.sleep(0)
+    expectRejected(first, reason)
+    expect(#cleanup.calls).to.equal(1)
+  end)
+
+  it("skips a collected cleanup that has already rejected", function()
+    local root = U.root()
+    local hold, _, reject = Future.withResolvers(root.host)
+    local turn, resume = Future.withResolvers(root.host)
+    local inner, cleanup = effectWithCleanup(root, function()
+      return hold
+    end)
+    local outer = root:effect(cordis.iter(function(yield)
+      yield(inner)
+      yield(function()
+        return turn
+      end)
+    end))
+    local first, owner = inner(), outer()
+    local reason = {}
+    reject(reason)
+    U.sleep(0)
+    expectRejected(first, reason)
+    expect(owner:state()).to.equal("pending")
+    resume()
+    owner:await()
+    expect(#cleanup.calls).to.equal(1)
+  end)
+
+  it("retains the owner registration when an iterator yields its own disposer", function()
+    local root = U.root()
+    local gate, open = Future.withResolvers(root.host)
+    local calls = 0
+    local off
+    off = root:effect(cordis.asyncIter(function(yield)
+      gate:await()
+      yield(function()
+        calls = calls + 1
+      end)
+      yield(off)
+    end))
+    open()
+    off:await()
+    expect(#root.fiber:getEffects()).to.equal(1)
+    root:close():await()
+    expect(calls).to.equal(1)
+  end)
+
+  it("keeps the first request and owner pending while setup rolls back", function()
+    local root = U.root()
+    local setup, _, failSetup = Future.withResolvers(root.host)
+    local ready, entered = root.host.latch(), root.host.latch()
+    local hold, _, reject = Future.withResolvers(root.host)
+    local calls = 0
+    local off = root:effect(cordis.asyncIter(function(yield)
+      yield(function()
+        calls = calls + 1
+        entered:open()
+        hold:await()
+      end)
+      ready:open()
+      setup:await()
+    end))
+    ready:wait()
+    local first = off()
+    local close = root:close()
+    failSetup("setup failed")
+    entered:wait()
+    U.sleep(0)
+    expect(first:state()).to.equal("pending")
+    expect(close:state()).to.equal("pending")
+    local reason = {}
+    reject(reason)
+    U.sleep(0)
+    expectRejected(first, reason)
+    close:await()
+    expect(calls).to.equal(1)
+  end)
+end)
