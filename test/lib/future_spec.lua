@@ -454,4 +454,49 @@ describe("Future regressions", function()
     end)
     expect(ok).to.equal(true, err)
   end)
+
+  it("treats non-callable handlers in next, catch, and finally as absent", function()
+    local host = U.host()
+    local reason = { tag = "reason" }
+
+    expect(Future.resolve(host, 1):next(false):await()).to.equal(1)
+    expect(Future.resolve(host, 2):next(123, false):await()).to.equal(2)
+    expect(Future.resolve(host, 3):_next(false, {}):await()).to.equal(3)
+
+    local okCatch, errCatch = pcall(function()
+      Future.reject(host, reason):catch(false):await()
+    end)
+    expect(okCatch).to.equal(false)
+    expect(rawequal(errCatch, reason)).to.equal(true)
+
+    local okNextRej, errNextRej = pcall(function()
+      Future.reject(host, reason):next(nil, "nope"):await()
+    end)
+    expect(okNextRej).to.equal(false)
+    expect(rawequal(errNextRej, reason)).to.equal(true)
+
+    expect(Future.resolve(host, 4):finally(false):await()).to.equal(4)
+    local okFinRej, errFinRej = pcall(function()
+      Future.reject(host, reason):finally(false):await()
+    end)
+    expect(okFinRej).to.equal(false)
+    expect(rawequal(errFinRej, reason)).to.equal(true)
+
+    local calls = 0
+    local callable = setmetatable({}, {
+      __call = function(_, v)
+        calls = calls + 1
+        return v + 10
+      end,
+    })
+    local finCalls = 0
+    local finCallable = setmetatable({}, {
+      __call = function()
+        finCalls = finCalls + 1
+      end,
+    })
+    expect(Future.resolve(host, 5):next(callable):finally(finCallable):await()).to.equal(15)
+    expect(calls).to.equal(1)
+    expect(finCalls).to.equal(1)
+  end)
 end)

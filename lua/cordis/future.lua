@@ -4,6 +4,9 @@
 -- never run synchronously inside `resolve` / `reject`: they are queued on a
 -- per-host job queue that is drained by a host task, like JS microtasks.
 -- `await` blocks the current host task; it must be called inside a task.
+local proto = require("cordis.proto")
+local symbols = require("cordis.symbols")
+
 local M = {}
 
 local PENDING, FULFILLED, REJECTED = 0, 1, 2
@@ -943,9 +946,21 @@ function runNextReaction(f, parent, onFulfilled, onRejected, scope, state, value
   end
 end
 
+local function asCallable(fn)
+  if type(fn) == "function" then
+    return fn
+  end
+  if fn ~= nil and proto.callable(fn) and not symbols.isSymbol(fn) then
+    return fn
+  end
+  return nil
+end
+
 ---`then` is a Lua keyword, so it is spelled `next`.
 -- `next` without capturing: for the library's own bookkeeping reactions
 function Future:_next(onFulfilled, onRejected)
+  onFulfilled = asCallable(onFulfilled)
+  onRejected = asCallable(onRejected)
   local f = create(self._host)
   self._handled = true
   if self._state == PENDING then
@@ -960,6 +975,8 @@ end
 ---`then` is a Lua keyword, so it is spelled `next`. On a host with `capture`
 ---the handlers run in the execution context captured here.
 function Future:next(onFulfilled, onRejected)
+  onFulfilled = asCallable(onFulfilled)
+  onRejected = asCallable(onRejected)
   local host = self._host
   local scope = M.capture(host)
   local f = create(host)
@@ -982,6 +999,7 @@ function Future:_catch(onRejected)
 end
 
 function Future:finally(onFinally)
+  onFinally = asCallable(onFinally)
   if onFinally == nil then
     return self:next(nil, nil)
   end
