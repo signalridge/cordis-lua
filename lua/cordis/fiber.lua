@@ -531,11 +531,12 @@ function Fiber:effect(execute, lbl)
       end
       disposables[#disposables + 1] = remember(host, scope, d)
       this._disposables:delete(d)
+      local target = child and child.wrapper or d
       local m
-      if rawequal(getmetatable(d), Disposer) then
-        m = rawget(d, S.effect)
-      elseif type(d) == "table" then
-        m = proto.get(d, S.effect, d)
+      if rawequal(getmetatable(target), Disposer) then
+        m = rawget(target, S.effect)
+      elseif type(target) == "table" then
+        m = proto.get(target, S.effect, target)
       end
       if m then
         meta.children[#meta.children + 1] = m

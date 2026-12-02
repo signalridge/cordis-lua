@@ -10,11 +10,11 @@ local function expectRejected(task, reason)
   expect(rawequal(err, reason)).to.equal(true)
 end
 
-local function effectWithCleanup(root, callback)
+local function effectWithCleanup(root, callback, label)
   local cleanup = spy.fn(callback)
   local off = root:effect(function()
     return cleanup
-  end)
+  end, label)
   return off, cleanup
 end
 
@@ -143,20 +143,29 @@ describe("effect cleanup", function()
       local hold, _, reject = Future.withResolvers(root.host)
       local inner, cleanup = effectWithCleanup(root, function()
         return hold
-      end)
+      end, "inner")
       local outer
       if setup == "explicit await" then
         local alias = inner:await()
         outer = root:effect(function()
           return alias
-        end)
+        end, "outer")
       else
-        outer = root:effect(cordis.async(function()
-          return inner
-        end))
+        outer = root:effect(
+          cordis.async(function()
+            return inner
+          end),
+          "outer"
+        )
       end
       outer:await()
-      expect(#root.fiber:getEffects()).to.equal(1)
+      local effects = root.fiber:getEffects()
+      expect(#effects).to.equal(1)
+      expect(effects[1].label).to.equal("outer")
+      expect(#effects[1].children).to.equal(1)
+      expect(effects[1].children[1].label).to.equal("inner")
+      expect(#outer[cordis.Context.effect].children).to.equal(1)
+      expect(outer[cordis.Context.effect].children[1].label).to.equal("inner")
       local first = inner()
       local owner = outer()
       U.sleep(0)
