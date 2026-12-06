@@ -27,7 +27,7 @@ Note that running the full test suite requires more than the bare minimum core `
 
 ### Packaging notes for external hosts
 
-- **Reference scheduler specs**: `test/run.lua` discovers every `*_spec.lua` file by default. `test/lib/host_spec.lua` and `test/lib/capture_spec.lua` call `require("cordis.host.coroutine")` at file top level, so if your embedder does not ship `cordis.host.coroutine`, loading those two files fails unless you omit them from the `files` list passed to `kit.runner.run`. `test/timer/fixes_spec.lua` handles its reference-scheduler test via `U.requires("reference scheduler")` and skips cleanly.
+- **Reference scheduler specs**: `test/run.lua` discovers every `*_spec.lua` file by default. `test/lib/host_spec.lua` and `test/lib/capture_spec.lua` call `require("cordis.host.coroutine")` at file top level, so if your embedder does not ship `cordis.host.coroutine`, loading those two files fails unless you omit them from the `files` list passed to `kit.runner.run`. Reference-scheduler cases in `test/timer/fixes_spec.lua`, `test/lib/close_spec.lua`, and `test/lib/future_spec.lua` use `U.requires("reference scheduler")` and skip cleanly.
 - **Missing virtual time or `debug`**: cases requiring fake timers (`U.withTimers`, `U.advance`, `U.runAll`) or Lua's `debug` library (`U.requires("debug")`) skip themselves and report their reasons (see [deviations.md](deviations.md#host-notes)).
 
 ## Hosts with `capture`

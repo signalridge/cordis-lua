@@ -300,6 +300,7 @@ describe("Future regressions", function()
   end)
 
   it("preserves wait-dep tracking when a reaction resolves to an eager __future thenable", function()
+    U.requires("reference scheduler")
     local sched = require("cordis.host.coroutine").new({ eager = true })
     local ok, err = sched.drive(function()
       local host = sched.host
@@ -325,6 +326,7 @@ describe("Future regressions", function()
   end)
 
   it("uses rawequal for WAITER/ADOPT sentinels without invoking __eq (#19, #35)", function()
+    U.requires("reference scheduler")
     local eqCalls = 0
     local cb = setmetatable({}, {
       __call = function(_, v)
@@ -391,6 +393,7 @@ describe("Future regressions", function()
   end)
 
   it("compacts cancelled await waiters and clears empty _reactions while preserving FIFO (#35)", function()
+    U.requires("reference scheduler")
     local sched = require("cordis.host.coroutine").new({ eager = true, contexts = true })
     local ok, err = sched.drive(function()
       local host = sched.host
@@ -527,58 +530,31 @@ describe("Future regressions", function()
     expect(cBox.captured).to.equal(cErr)
   end)
 
-  it("classifies protected metatables, non-callable __call, and proto objects consistently", function()
+  local function expectNonCallableHandler(host, h, err)
+    expect(Future.resolve(host, 9):next(h):await()).to.equal(9)
+    local box = Future.reject(host, err)
+      :catch(h)
+      :next(function()
+        return { unexpected = true }
+      end, function(e)
+        return { captured = e }
+      end)
+      :await()
+    expect(box.captured).to.equal(err)
+  end
+
+  it("classifies non-callable __call, proto objects, and debug-absent fallback consistently", function()
     local host = U.host()
     local proto = require("cordis.proto")
-
-    local protectedStr = setmetatable({}, {
-      __metatable = "locked",
-      __call = function(_, v)
-        return v * 3
-      end,
-    })
-    expect(Future.resolve(host, 7):next(protectedStr):await()).to.equal(21)
-
-    local protectedTbl = setmetatable({}, {
-      __metatable = {},
-      __call = function(_, v)
-        return v * 3
-      end,
-    })
-    expect(Future.resolve(host, 7):next(protectedTbl):await()).to.equal(21)
-
-    local decoyCalls = 0
-    local misleading = setmetatable({}, {
-      __metatable = {
-        __call = function()
-          decoyCalls = decoyCalls + 1
-          return 999
-        end,
-      },
-    })
-    expect(Future.resolve(host, 7):next(misleading):await()).to.equal(7)
-    expect(decoyCalls).to.equal(0)
 
     local err = { code = "keep" }
     local disabled = setmetatable({}, { __call = false })
     local inherited = proto.create(disabled)
     local disabledProxy = proto.proxy(disabled, {})
 
-    for _, h in ipairs({ misleading, disabled, inherited, disabledProxy }) do
-      expect(Future.resolve(host, 9):next(h):await()).to.equal(9)
-      local box = Future.reject(host, err)
-        :catch(h)
-        :next(function()
-          return { unexpected = true }
-        end, function(e)
-          return { captured = e }
-        end)
-        :await()
-      expect(box.captured).to.equal(err)
+    for _, h in ipairs({ disabled, inherited, disabledProxy }) do
+      expectNonCallableHandler(host, h, err)
     end
-
-    local callableProxy = proto.proxy(protectedTbl, {})
-    expect(Future.resolve(host, 4):next(callableProxy):await()).to.equal(12)
 
     local applyProxy = proto.proxy({}, {
       apply = function(_, _, v)
@@ -588,7 +564,12 @@ describe("Future regressions", function()
     expect(Future.resolve(host, 4):next(applyProxy):await()).to.equal(14)
 
     -- Deep acyclic proxy chain (> 16 hops) remains callable, while cyclic __call is rejected.
-    local deep = protectedTbl
+    local plainCallable = setmetatable({}, {
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    local deep = plainCallable
     for _ = 1, 20 do
       deep = proto.proxy(deep, {})
     end
@@ -601,31 +582,11 @@ describe("Future regressions", function()
     expect(proto.callable(cyclic)).to.equal(false)
     expect(Future.resolve(host, 7):next(cyclic):await()).to.equal(7)
 
-    -- A protection marker referencing symbols._Symbol must not spoof symbols.isSymbol().
-    local symbols = require("cordis.symbols")
-    local symbolSpoof = setmetatable({}, {
-      __metatable = symbols._Symbol,
-      __call = function(_, v)
-        return v * 3
-      end,
-    })
-    expect(symbols.isSymbol(symbolSpoof)).to.equal(false)
-    expect(proto.callable(symbolSpoof)).to.equal(true)
-    expect(Future.resolve(host, 7):next(symbolSpoof):await()).to.equal(21)
-
     -- Invalid truthy apply traps are treated identically as non-callable instead of falling back to target.
-    local badTrap = proto.proxy(protectedTbl, { apply = 123 })
+    local badTrap = proto.proxy(plainCallable, { apply = 123 })
     expect(proto.callable(badTrap)).to.equal(false)
     expect(Future.resolve(host, 7):next(badTrap):await()).to.equal(7)
-    local badTrapBox = Future.reject(host, err)
-      :catch(badTrap)
-      :next(function()
-        return { unexpected = true }
-      end, function(e)
-        return { captured = e }
-      end)
-      :await()
-    expect(badTrapBox.captured).to.equal(err)
+    expectNonCallableHandler(host, badTrap, err)
 
     -- Contract check: proto.callable matches proto.apply behavior on callable vs non-callable objects.
     expect(proto.callable(applyProxy)).to.equal(true)
@@ -634,6 +595,19 @@ describe("Future regressions", function()
     expect(select(1, pcall(proto.apply, disabledProxy, disabledProxy, 4))).to.equal(false)
 
     -- Fallback when debug is unavailable falls back to getmetatable() guard inspection.
+    local protectedStr = setmetatable({}, {
+      __metatable = "locked",
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    local misleading = setmetatable({}, {
+      __metatable = {
+        __call = function()
+          return 999
+        end,
+      },
+    })
     local savedDebug = _G.debug
     local okFallback, fallbackErr = pcall(function()
       _G.debug = nil
@@ -653,28 +627,6 @@ describe("Future regressions", function()
     end)
     _G.debug = savedDebug
     assert(okFallback, fallbackErr)
-
-    -- Primitive-type callable metatable and proxy wrapping it remain callable.
-    local savedNumMt = debug.getmetatable(0)
-    local okNum, numErr = pcall(function()
-      debug.setmetatable(0, {
-        __call = function(_, v)
-          return v * 3
-        end,
-      })
-      local numProxy = proto.proxy(0, {})
-      expect(proto.callable(0)).to.equal(true)
-      expect(proto.callable(numProxy)).to.equal(true)
-      expect(proto.apply(numProxy, numProxy, 7)).to.equal(21)
-      expect(Future.resolve(host, 7):next(numProxy):await()).to.equal(21)
-    end)
-    debug.setmetatable(0, savedNumMt)
-    assert(okNum, numErr)
-
-    -- Explicit apply = false falls back to the callable target.
-    local falseTrap = proto.proxy(protectedTbl, { apply = false })
-    expect(proto.callable(falseTrap)).to.equal(true)
-    expect(Future.resolve(host, 7):next(falseTrap):await()).to.equal(21)
 
     -- Proxy handler trap lookup happens inside the settled reaction, at most once, only for the taken branch.
     local boom = { code = "trap-getter" }
@@ -743,6 +695,180 @@ describe("Future regressions", function()
     resolveDyn(6)
     expect(dynNext:await()).to.equal(30)
     expect(dynLookups).to.equal(1)
+  end)
+
+  it("classifies protected and primitive metatables with the debug library", function()
+    U.requires("debug")
+    if type(debug.getmetatable) ~= "function" or type(debug.setmetatable) ~= "function" then
+      U.skip("needs debug metatable helpers")
+    end
+    local host = U.host()
+    local proto = require("cordis.proto")
+
+    local protectedStr = setmetatable({}, {
+      __metatable = "locked",
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    expect(Future.resolve(host, 7):next(protectedStr):await()).to.equal(21)
+
+    local protectedTbl = setmetatable({}, {
+      __metatable = {},
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    expect(Future.resolve(host, 7):next(protectedTbl):await()).to.equal(21)
+
+    local decoyCalls = 0
+    local misleading = setmetatable({}, {
+      __metatable = {
+        __call = function()
+          decoyCalls = decoyCalls + 1
+          return 999
+        end,
+      },
+    })
+    expect(Future.resolve(host, 7):next(misleading):await()).to.equal(7)
+    expect(decoyCalls).to.equal(0)
+
+    local err = { code = "keep" }
+    expectNonCallableHandler(host, misleading, err)
+
+    local callableProxy = proto.proxy(protectedTbl, {})
+    expect(Future.resolve(host, 4):next(callableProxy):await()).to.equal(12)
+
+    -- Deep acyclic proxy chain (> 16 hops) over protected-metatable target remains callable.
+    local deep = protectedTbl
+    for _ = 1, 20 do
+      deep = proto.proxy(deep, {})
+    end
+    expect(proto.callable(deep)).to.equal(true)
+    expect(proto.apply(deep, deep, 7)).to.equal(21)
+    expect(Future.resolve(host, 7):next(deep):await()).to.equal(21)
+
+    -- A protection marker referencing symbols._Symbol must not spoof symbols.isSymbol().
+    local symbols = require("cordis.symbols")
+    local symbolSpoof = setmetatable({}, {
+      __metatable = symbols._Symbol,
+      __call = function(_, v)
+        return v * 3
+      end,
+    })
+    expect(symbols.isSymbol(symbolSpoof)).to.equal(false)
+    expect(proto.callable(symbolSpoof)).to.equal(true)
+    expect(Future.resolve(host, 7):next(symbolSpoof):await()).to.equal(21)
+
+    -- Invalid truthy apply traps are treated identically as non-callable instead of falling back to target.
+    local badTrap = proto.proxy(protectedTbl, { apply = 123 })
+    expect(proto.callable(badTrap)).to.equal(false)
+    expect(Future.resolve(host, 7):next(badTrap):await()).to.equal(7)
+    expectNonCallableHandler(host, badTrap, err)
+
+    -- Primitive-type callable metatable and proxy wrapping it remain callable.
+    local savedNumMt = debug.getmetatable(0)
+    local okNum, numErr = pcall(function()
+      debug.setmetatable(0, {
+        __call = function(_, v)
+          return v * 3
+        end,
+      })
+      local numProxy = proto.proxy(0, {})
+      expect(proto.callable(0)).to.equal(true)
+      expect(proto.callable(numProxy)).to.equal(true)
+      expect(proto.apply(numProxy, numProxy, 7)).to.equal(21)
+      expect(Future.resolve(host, 7):next(numProxy):await()).to.equal(21)
+    end)
+    debug.setmetatable(0, savedNumMt)
+    assert(okNum, numErr)
+
+    -- Explicit apply = false falls back to the callable target.
+    local falseTrap = proto.proxy(protectedTbl, { apply = false })
+    expect(proto.callable(falseTrap)).to.equal(true)
+    expect(Future.resolve(host, 7):next(falseTrap):await()).to.equal(21)
+
+    -- NaN as a callable proxy target uses numeric metatable cleanly.
+    do
+      local savedNumMt2 = debug.getmetatable(0)
+      local okNan, nanErr = pcall(function()
+        local finNan = 0
+        debug.setmetatable(0, {
+          __call = function(_, v)
+            if v == nil then
+              finNan = finNan + 1
+              return nil
+            end
+            return v * 3
+          end,
+        })
+        local nanProxy = proto.proxy(0 / 0, {})
+        expect(proto.callable(nanProxy)).to.equal(true)
+        expect(proto.apply(nanProxy, nanProxy, 7)).to.equal(21)
+        expect(Future.resolve(host, 7):next(nanProxy):await()).to.equal(21)
+        expect(Future.resolve(host, 7):finally(nanProxy):await()).to.equal(7)
+        expect(finNan).to.equal(1)
+      end)
+      debug.setmetatable(0, savedNumMt2)
+      assert(okNan, nanErr)
+    end
+
+    -- Callable `false` used as a __call metamethod works across proto & Future.
+    do
+      local savedBoolMt = debug.getmetatable(false)
+      local okBool, boolErr = pcall(function()
+        local calls = 0
+        debug.setmetatable(false, {
+          __call = function(_, _, v)
+            calls = calls + 1
+            return type(v) == "number" and v * 3 or calls
+          end,
+        })
+        local falseCallable = setmetatable({}, { __call = false })
+        expect(proto.callable(falseCallable)).to.equal(true)
+        expect(proto._resolveCallable(falseCallable) ~= nil).to.equal(true)
+        expect(proto.apply(falseCallable, falseCallable, 7)).to.equal(21)
+        expect(Future.resolve(host, 7):next(falseCallable):await()).to.equal(21)
+        expect(Future.resolve(host, 9):finally(falseCallable):await()).to.equal(9)
+        expect(calls).to.equal(3)
+
+        -- Negative checks while false metatable is callable: unrelated non-callables stay non-callable.
+        local plain = {}
+        expect(proto.callable(plain)).to.equal(false)
+        expect(proto.callable(17)).to.equal(false)
+        expect(select(1, pcall(proto.apply, plain, plain, 7))).to.equal(false)
+        expect(select(1, pcall(proto.apply, 17, 17, 7))).to.equal(false)
+
+        -- Dynamic trap inside a false-valued __call chain resolves only once per Future step / apply.
+        local trapLookups = 0
+        local dynBoolTrap = proto.proxy(
+          {},
+          setmetatable({}, {
+            __index = function(_, k)
+              if k == "apply" then
+                trapLookups = trapLookups + 1
+                return function(_, _, _, _, v)
+                  return v + 1
+                end
+              end
+            end,
+          })
+        )
+        debug.setmetatable(false, { __call = dynBoolTrap })
+        expect(Future.resolve(host, 7):next(falseCallable):await()).to.equal(8)
+        expect(trapLookups).to.equal(1)
+        expect(proto.apply(falseCallable, falseCallable, 7)).to.equal(8)
+        expect(trapLookups).to.equal(2)
+      end)
+      debug.setmetatable(false, savedBoolMt)
+      assert(okBool, boolErr)
+    end
+  end)
+
+  it("runs dynamic apply traps in captured scope and adopts spawned __future values once", function()
+    U.requires("reference scheduler")
+    local host = U.host()
+    local proto = require("cordis.proto")
 
     -- Context-enabled scheduling (both deferred & eager): dynamic apply lookup runs in captured
     -- scope and nonblockingly, and spawned __future values are adopted at most once.
@@ -839,82 +965,6 @@ describe("Future regressions", function()
       assert(okCtx, errCtx)
       expect(seenCtx).to.equal("subscriber")
       expect(seenCatchCtx).to.equal("subscriber")
-    end
-
-    -- NaN as a callable proxy target uses numeric metatable cleanly.
-    do
-      local savedNumMt2 = debug.getmetatable(0)
-      local okNan, nanErr = pcall(function()
-        local finNan = 0
-        debug.setmetatable(0, {
-          __call = function(_, v)
-            if v == nil then
-              finNan = finNan + 1
-              return nil
-            end
-            return v * 3
-          end,
-        })
-        local nanProxy = proto.proxy(0 / 0, {})
-        expect(proto.callable(nanProxy)).to.equal(true)
-        expect(proto.apply(nanProxy, nanProxy, 7)).to.equal(21)
-        expect(Future.resolve(host, 7):next(nanProxy):await()).to.equal(21)
-        expect(Future.resolve(host, 7):finally(nanProxy):await()).to.equal(7)
-        expect(finNan).to.equal(1)
-      end)
-      debug.setmetatable(0, savedNumMt2)
-      assert(okNan, nanErr)
-    end
-
-    -- Callable `false` used as a __call metamethod works across proto & Future.
-    do
-      local savedBoolMt = debug.getmetatable(false)
-      local okBool, boolErr = pcall(function()
-        local calls = 0
-        debug.setmetatable(false, {
-          __call = function(_, _, v)
-            calls = calls + 1
-            return type(v) == "number" and v * 3 or calls
-          end,
-        })
-        local falseCallable = setmetatable({}, { __call = false })
-        expect(proto.callable(falseCallable)).to.equal(true)
-        expect(proto._resolveCallable(falseCallable) ~= nil).to.equal(true)
-        expect(proto.apply(falseCallable, falseCallable, 7)).to.equal(21)
-        expect(Future.resolve(host, 7):next(falseCallable):await()).to.equal(21)
-        expect(Future.resolve(host, 9):finally(falseCallable):await()).to.equal(9)
-        expect(calls).to.equal(3)
-
-        -- Negative checks while false metatable is callable: unrelated non-callables stay non-callable.
-        local plain = {}
-        expect(proto.callable(plain)).to.equal(false)
-        expect(proto.callable(17)).to.equal(false)
-        expect(select(1, pcall(proto.apply, plain, plain, 7))).to.equal(false)
-        expect(select(1, pcall(proto.apply, 17, 17, 7))).to.equal(false)
-
-        -- Dynamic trap inside a false-valued __call chain resolves only once per Future step / apply.
-        local trapLookups = 0
-        local dynBoolTrap = proto.proxy(
-          {},
-          setmetatable({}, {
-            __index = function(_, k)
-              if k == "apply" then
-                trapLookups = trapLookups + 1
-                return function(_, _, _, _, v)
-                  return v + 1
-                end
-              end
-            end,
-          })
-        )
-        debug.setmetatable(false, { __call = dynBoolTrap })
-        expect(Future.resolve(host, 7):next(falseCallable):await()).to.equal(8)
-        expect(trapLookups).to.equal(1)
-        expect(proto.apply(falseCallable, falseCallable, 7)).to.equal(8)
-        expect(trapLookups).to.equal(2)
-      end)
-      debug.setmetatable(false, savedBoolMt)
-      assert(okBool, boolErr)
     end
   end)
 end)
