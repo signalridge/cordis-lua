@@ -122,9 +122,17 @@ local function locateValues(ctx, name)
       end
       tbl = proto.getPrototypeOf(tbl)
     end
-    impl = fiber.committed and fiber.committed[name]
-    if impl or has(fiber.inject, name) then
-      return true, fiber, impl
+    -- a fiber with an execution declares the names of its committed view,
+    -- which may differ from the current `inject` after a replacement
+    -- (`committed` holds every declared name: there are no optional injects)
+    local committed = fiber.committed
+    if committed then
+      impl = committed[name]
+      if impl then
+        return true, fiber, impl
+      end
+    elseif has(fiber.inject, name) then
+      return true, fiber, nil
     end
     if not fiber.runtime then
       return false, nil, nil
@@ -133,10 +141,11 @@ local function locateValues(ctx, name)
   end
 end
 
--- `fiber` is the fiber whose `inject` admits the access, and `impl` is the impl the access reaches.
+-- `fiber` is the fiber that declares the service, and `impl` is the impl the access reaches.
+-- A fiber with an execution declares the names in its committed view; otherwise, the names in its `inject`.
 -- - `{ impl }`: a fiber provides the impl itself in the same isolation.
 -- - `{ fiber, impl }`: the impl comes from the committed view of `fiber`.
--- - `{ fiber }`: `fiber` declares the service but is inactive.
+-- - `{ fiber }`: `fiber` declares the service but has no execution.
 -- - `nil`: no fiber declares the service, or the walk reaches a context that isolates `name` again.
 function M.locate(ctx, name)
   local found, fiber, impl = locateValues(ctx, name)

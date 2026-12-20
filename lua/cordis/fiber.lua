@@ -99,6 +99,94 @@ end
 
 M._callDisposer = callDisposer
 
+-- Run `list` in reverse order. Disposers start synchronously until one
+-- returns a thenable; each later one starts after the previous one settled,
+-- whether or not it failed. Returns `nil, err, failed` when all were
+-- synchronous; otherwise a Future that settles after `settle(ok, err)` ran.
+local function drainSerial(host, list, settle)
+  local task
+  local errCount, firstErr, errs = 0, nil, nil
+  local function recordError(e)
+    errCount = errCount + 1
+    if errCount == 1 then
+      firstErr = e
+    else
+      if not errs then
+        errs = { firstErr == nil and symbols.null or firstErr }
+      end
+      errs[errCount] = e == nil and symbols.null or e
+    end
+  end
+  for i = #list, 1, -1 do
+    local d = list[i]
+    if task then
+      task = task:_next(function()
+        return callDisposer(host, d)
+      end, function(reason)
+        recordError(reason)
+        return callDisposer(host, d)
+      end)
+    else
+      local ok, result = pcall(callDisposer, host, d)
+      if not ok then
+        recordError(result)
+      elseif future.isThenable(result) then
+        task = Future.resolve(host, result)
+      end
+    end
+  end
+  local function collectedError()
+    if errCount == 1 then
+      return firstErr
+    end
+    return errors.AggregateError.new(errs, "one or more disposers failed")
+  end
+  if not task then
+    if errCount > 0 then
+      return nil, collectedError(), true
+    end
+    return nil
+  end
+  return task:_next(function()
+    if errCount > 0 then
+      settle(false, collectedError())
+    else
+      settle(true)
+    end
+  end, function(reason)
+    recordError(reason)
+    settle(false, collectedError())
+  end)
+end
+
+-- The disposers a component execution collects (returned, or yielded by an
+-- iterator) form one entry of the fiber, drained in LIFO order one after
+-- another, as the disposers of an effect are; the other entries of the
+-- fiber are disposed concurrently with it.
+local ApplyGroup = { __name = "cordis.ApplyGroup" }
+ApplyGroup.__index = ApplyGroup
+function ApplyGroup:__call()
+  local fiber = self.fiber
+  if rawequal(fiber._applyGroup, self) then
+    fiber._applyGroup = nil
+  end
+  local list = self.list:clear()
+  local f, resolve, reject = Future.withResolvers(self.host)
+  local task, err, failed = drainSerial(self.host, list, function(ok, e)
+    if ok then
+      resolve(nil)
+    else
+      reject(e)
+    end
+  end)
+  if task then
+    return f
+  end
+  if failed then
+    error(err, 0)
+  end
+end
+
 -- an effect disposer: callable, awaitable, carries `[Context.effect]` meta
 local Disposer = { __name = "cordis.EffectDisposer" }
 Disposer.__index = Disposer
@@ -138,7 +226,25 @@ function Fiber:constructor(parent, config, inject, runtime, options)
   local this = self
 
   local function collect(dispose)
-    this._disposables:push(remember(this.ctx.host, this._scope, dispose), dispose)
+    local group = this._applyGroup
+    if not group then
+      group = setmetatable({
+        fiber = this,
+        host = this.ctx.host,
+        list = DisposableList.new(),
+        [S.effect] = { label = "apply", children = {} },
+      }, ApplyGroup)
+      this._applyGroup = group
+      this._disposables:push(group)
+    end
+    -- a yielded effect of this fiber moves into the group
+    this._disposables:delete(dispose)
+    group.list:push(remember(this.ctx.host, this._scope, dispose), dispose)
+    local m = rawequal(getmetatable(dispose), Disposer) and rawget(dispose, S.effect)
+    if m then
+      local children = group[S.effect].children
+      children[#children + 1] = m
+    end
   end
 
   if runtime then
@@ -269,7 +375,12 @@ function Fiber:constructor(parent, config, inject, runtime, options)
 end
 
 function Fiber:leak(dispose)
-  return self.ctx.fiber._disposables:delete(dispose)
+  local fiber = self.ctx.fiber
+  if fiber._disposables:delete(dispose) then
+    return true
+  end
+  local group = fiber._applyGroup
+  return group ~= nil and group.list:delete(dispose)
 end
 
 Fiber.__get.name = function(self)
@@ -460,62 +571,15 @@ function Fiber:effect(execute, lbl)
     local barrier = reserve()
     local list = disposables
     disposables = {}
-    local task
-    local errCount, firstErr, errs = 0, nil, nil
-    local function recordError(e)
-      errCount = errCount + 1
-      if errCount == 1 then
-        firstErr = e
-      else
-        if not errs then
-          errs = { firstErr == nil and symbols.null or firstErr }
-        end
-        errs[errCount] = e == nil and symbols.null or e
-      end
-    end
-    for i = #list, 1, -1 do
-      local d = list[i]
-      if task then
-        task = task:_next(function()
-          return callDisposer(host, d)
-        end, function(reason)
-          recordError(reason)
-          return callDisposer(host, d)
-        end)
-      else
-        local ok, result = pcall(callDisposer, host, d)
-        if not ok then
-          recordError(result)
-        elseif future.isThenable(result) then
-          task = Future.resolve(host, result)
-        end
-      end
-    end
-    local function collectedError()
-      if errCount == 1 then
-        return firstErr
-      end
-      return errors.AggregateError.new(errs, "one or more disposers failed")
-    end
+    local task, err, failed = drainSerial(host, list, finish)
     if not task then
-      if errCount > 0 then
-        local e = collectedError()
-        finish(false, e)
-        error(e, 0)
+      if failed then
+        finish(false, err)
+        error(err, 0)
       end
       finish(true)
       return nil
     end
-    task:_next(function()
-      if errCount > 0 then
-        finish(false, collectedError())
-      else
-        finish(true)
-      end
-    end, function(reason)
-      recordError(reason)
-      finish(false, collectedError())
-    end)
     return barrier
   end
 
