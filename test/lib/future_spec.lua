@@ -296,7 +296,8 @@ describe("Future regressions", function()
       end)
     local f = task()
     F.addWaitDep(gate, f)
-    expect(f).to.reject("cannot await")
+    -- a generic cycle (no `_waitCycleErr`) gets a neutral message
+    expect(f).to.reject("cannot await a future that waits on the awaiting task")
   end)
 
   it("preserves wait-dep tracking when a reaction resolves to an eager __future thenable", function()

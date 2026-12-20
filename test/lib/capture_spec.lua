@@ -360,6 +360,36 @@ describe("host.capture, cancellable apply", function()
     end)
   end)
 
+  -- the apply task is closed while an effect setup is suspended: the setup
+  -- never returns, but its cleanup still settles and disposes what it collected
+  it("settles an effect whose setup is cancelled with the apply task", function()
+    both(function(sched, root)
+      local gate = sched.host.latch()
+      local cleaned = 0
+      local fiber = root:use(function(ctx)
+        ctx:effect(cordis.iter(function(yield)
+          -- a yielded disposer and a nested effect are both rolled back
+          yield(function()
+            cleaned = cleaned + 1
+          end)
+          ctx:effect(function()
+            return function()
+              cleaned = cleaned + 1
+            end
+          end)
+          gate:wait()
+        end))
+      end)
+      sched.host.sleep(0)
+      expect(fiber.state).to.equal(FiberState.LOADING)
+      cordis.await(fiber:dispose())
+      expect(fiber.state).to.equal(FiberState.DISPOSED)
+      expect(cleaned).to.equal(2)
+      cordis.await(root:close())
+      gate:open()
+    end)
+  end)
+
   it("preserves failure when a live fiber rejects with future.CANCELLED under capture", function()
     both(function(sched, root)
       local logged = 0

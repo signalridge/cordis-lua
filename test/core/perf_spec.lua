@@ -1962,4 +1962,30 @@ describe("cordis hot-path storage and dispatch invariants", function()
     expect(seen).to.deep.equal({ "on:go", "on:stop", "once:1" })
     cordis.await(f:dispose())
   end)
+
+  -- one `setPrototypeOf` (every loader entry load does one) bumps the global
+  -- watch epoch; the watched-key fast path re-arms instead of staying off
+  it("re-arms the watched-key fast path after setPrototypeOf", function()
+    local proto = cordis.proto
+    local S = cordis.symbols
+    local ctx = U.root():extend({})
+    expect(proto._getWatched(ctx, S.shadow)).to.equal(nil)
+    local s = proto._state[ctx]
+    local armed = s.wepoch
+    expect(armed ~= nil).to.equal(true)
+
+    proto.setPrototypeOf(proto.create(nil), proto.create(nil))
+    expect(proto._getWatched(ctx, S.shadow)).to.equal(nil)
+    expect(s.wepoch > armed).to.equal(true)
+    -- contexts created afterwards start armed
+    local fresh = U.root():extend({})
+    expect(proto._state[fresh].wepoch).to.equal(s.wepoch)
+
+    -- a watched key written later on a prototype is still seen
+    local grand = ctx:extend({})
+    expect(proto._getWatched(grand, S.shadow)).to.equal(nil)
+    local site = {}
+    ctx[S.shadow] = site
+    expect(proto._getWatched(grand, S.shadow)).to.equal(site)
+  end)
 end)

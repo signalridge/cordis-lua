@@ -883,6 +883,161 @@ describe("P2 correctness fixes", function()
     expect(applied).to.deep.equal({ 0, 2 })
   end)
 
+  -- upstream #403: an update whose config fails to resolve does not
+  -- supersede an older valid update still resolving its config
+  it("keeps a valid update when a newer one fails config resolution", function()
+    local root = U.root()
+    local host = U.host()
+    local gate1, open1 = cordis.Future.withResolvers(host)
+    local paused1, markPaused1 = cordis.Future.withResolvers(host)
+    local commits = {}
+    local fiber = cordis.await(root:use(function() end, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 1 then
+          markPaused1()
+          gate1:await()
+        elseif cfg.value == 2 then
+          error(cordis.Error.new("invalid config"))
+        end
+        return resolve(cfg)
+      end,
+      commit = function(_, cfg)
+        commits[#commits + 1] = cfg.value
+      end,
+    }))
+
+    local u1 = cordis.async(function()
+      return fiber:update({ value = 1 })
+    end)()
+    paused1:await()
+    expect(function()
+      fiber:update({ value = 2 })
+    end).to.throw("invalid config")
+    open1()
+    cordis.await(u1)
+    expect(commits).to.deep.equal({ 1 })
+    expect(fiber.config.value).to.equal(1)
+  end)
+
+  -- upstream #476: an update resuming from config resolution after the
+  -- fiber was disposed does not commit
+  it("does not commit an update resolving its config across dispose", function()
+    local root = U.root()
+    local host = U.host()
+    local gate, open = cordis.Future.withResolvers(host)
+    local paused, markPaused = cordis.Future.withResolvers(host)
+    local commits = {}
+    local fiber = cordis.await(root:use(function() end, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 3 then
+          markPaused()
+          gate:await()
+        end
+        return resolve(cfg)
+      end,
+      commit = function(_, cfg)
+        commits[#commits + 1] = cfg.value
+      end,
+    }))
+
+    local u3 = cordis.async(function()
+      return fiber:update({ value = 3 })
+    end)()
+    paused:await()
+    cordis.await(fiber:dispose())
+    open()
+    expect(u3).to.reject("inactive context")
+    expect(commits).to.deep.equal({})
+    expect(fiber.config.value).to.equal(0)
+    expect(fiber.state).to.equal(FiberState.DISPOSED)
+  end)
+
+  -- two direct updates paused in config resolution run internal/update in
+  -- FIFO order, not concurrently
+  it("serializes direct updates that both paused resolving their config", function()
+    local root = U.root()
+    local host = U.host()
+    local gate1, open1 = cordis.Future.withResolvers(host)
+    local gate2, open2 = cordis.Future.withResolvers(host)
+    local seq = {}
+    local fiber = cordis.await(root:use(function(ctx)
+      ctx:on(
+        "internal/update",
+        cordis.async(function(_, cfg)
+          seq[#seq + 1] = "listen-start:" .. cfg.value
+          U.sleep(20)
+          seq[#seq + 1] = "listen-end:" .. cfg.value
+        end)
+      )
+    end, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 1 then
+          gate1:await()
+        elseif cfg.value == 2 then
+          gate2:await()
+        end
+        return resolve(cfg)
+      end,
+    }))
+
+    local u1 = cordis.async(function()
+      return fiber:update({ value = 1 })
+    end)()
+    local u2 = cordis.async(function()
+      return fiber:update({ value = 2 })
+    end)()
+    U.sleep(0)
+    open1()
+    U.sleep(0)
+    expect(seq).to.deep.equal({ "listen-start:1" })
+    open2()
+    cordis.Future.all(host, { u1, u2 }):await()
+    expect(seq).to.deep.equal({ "listen-start:1", "listen-end:1", "listen-start:2", "listen-end:2" })
+    expect(fiber.config.value).to.equal(2)
+  end)
+
+  -- a fiber that finished loading while the update resolved its config
+  -- goes through internal/update, not a direct restart
+  it("re-reads the loaded state after config resolution", function()
+    local root = U.root()
+    local host = U.host()
+    local gate, open = cordis.Future.withResolvers(host)
+    local paused, markPaused = cordis.Future.withResolvers(host)
+    local applied, updates = {}, {}
+    local fiber = root:plugin({
+      inject = { "dep" },
+      apply = function(ctx, cfg)
+        applied[#applied + 1] = cfg.value
+        ctx:on("internal/update", function(_, nextCfg)
+          -- veto the restart
+          updates[#updates + 1] = nextCfg.value
+        end)
+      end,
+    }, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 1 then
+          markPaused()
+          gate:await()
+        end
+        return resolve(cfg)
+      end,
+    })
+    U.sleep(0)
+    expect(fiber.state).to.equal(FiberState.PENDING)
+
+    local u = cordis.async(function()
+      return fiber:update({ value = 1 })
+    end)()
+    paused:await()
+    root:provide("dep", "value")
+    cordis.await(fiber)
+    expect(applied).to.deep.equal({ 0 })
+    open()
+    cordis.await(u)
+    expect(updates).to.deep.equal({ 1 })
+    expect(applied).to.deep.equal({ 0 })
+  end)
+
   it("serializes >=3 concurrent updates with sync middle update without deadlocking", function()
     local root = U.root()
     local host = U.host()
@@ -1477,7 +1632,8 @@ describe("P2 correctness fixes", function()
     local dispBadMtFiber = cordis.await(root:use(function()
       return objWithBadMt
     end))
-    expect(#dispBadMtFiber:getEffects()).to.equal(0)
+    -- the returned disposer is the one entry of the component execution
+    expect(#dispBadMtFiber:getEffects()).to.equal(1)
     cordis.await(dispBadMtFiber:dispose())
 
     -- Inject.resolve(false) and { inject = false } keep empty inject map compatibility
@@ -1598,5 +1754,294 @@ describe("P2 correctness fixes", function()
     luaChild.shadowSrc = altInst
     expect(cordis.proto.get(root, "ping", luaChild)(luaChild)).to.equal("alt:alt1")
     expect(root:ping()).to.equal("root:v1")
+  end)
+
+  -- `[Service.tracker] = false` opts out of tracing like nil, instead of
+  -- reaching `createTraceable` / `tr.noShadow` with a boolean on the root fast path
+  it("treats a false service tracker as no tracker", function()
+    local Bar = cordis.class("Bar")
+    function Bar:hello()
+      return "hi"
+    end
+    local root = U.root()
+    local bar = Bar.new()
+    rawset(bar, cordis.Service.tracker, false)
+    root.bar = bar
+    expect(root.bar:hello()).to.equal("hi")
+    root:mixin("bar", { "hello" })
+    expect(root:hello()).to.equal("hi")
+  end)
+
+  -- a component rejecting without a reason still fails its fiber
+  it("fails a fiber whose component rejects with nil", function()
+    local host = U.host()
+    local root = U.root()
+    local fiber = root:plugin(function()
+      return cordis.Future.reject(host, nil)
+    end)
+    expect(fiber:await()).to.reject()
+    expect(fiber.state).to.equal(FiberState.FAILED)
+    expect(fiber.error).never.to.equal(nil)
+  end)
+
+  -- upstream #414: a failing rollback of a failed effect setup neither
+  -- replaces the setup error nor goes unreported
+  describe("effect setup rollback", function()
+    local function capture(root)
+      local logged = {}
+      root.logger:exporter({
+        levels = { default = 3 },
+        export = function(msg)
+          logged[#logged + 1] = msg
+        end,
+      })
+      return logged
+    end
+
+    it("rethrows the setup error over a throwing rollback, which is logged", function()
+      local root = U.root()
+      local logged = capture(root)
+      local fiber = cordis.await(root:use(function() end))
+      expect(function()
+        fiber.ctx:effect(cordis.iter(function(yield)
+          yield(function()
+            error(cordis.Error.new("B"))
+          end)
+          error(cordis.Error.new("A"))
+        end))
+      end).to.throw("A")
+      expect(#logged).to.equal(1)
+    end)
+
+    it("logs a rejecting asynchronous rollback once", function()
+      local host = U.host()
+      local root = U.root()
+      local logged = capture(root)
+      local fiber = cordis.await(root:use(function() end))
+      expect(function()
+        fiber.ctx:effect(cordis.iter(function(yield)
+          yield(function()
+            return cordis.Future.reject(host, cordis.Error.new("B"))
+          end)
+          error(cordis.Error.new("A"))
+        end))
+      end).to.throw("A")
+      U.sleep(0)
+      expect(#logged).to.equal(1)
+    end)
+
+    it("leaves a rejecting rollback joined by the unloading owner to the owner", function()
+      local host = U.host()
+      local root = U.root()
+      local logged = capture(root)
+      local fiber = cordis.await(root:use(function() end))
+      expect(function()
+        fiber.ctx:effect(cordis.iter(function(yield)
+          yield(function()
+            return cordis.Future.reject(host, cordis.Error.new("B"))
+          end)
+          -- the owner unloads, joining this cleanup, while setup still runs
+          fiber:dispose()
+          error(cordis.Error.new("A"))
+        end))
+      end).to.throw("A")
+      cordis.await(fiber:await())
+      U.sleep(0)
+      expect(fiber.state).to.equal(FiberState.DISPOSED)
+      expect(#logged).to.equal(1)
+    end)
+
+    it("leaves a rejecting async rollback to an owner that joined during suspended setup", function()
+      local host = U.host()
+      local root = U.root()
+      local logged = capture(root)
+      local fiber = cordis.await(root:use(function() end))
+      local gate = host.latch()
+      fiber.ctx:effect(cordis.asyncIter(function(yield)
+        yield(function()
+          return cordis.Future.reject(host, cordis.Error.new("B"))
+        end)
+        gate:wait()
+        error(cordis.Error.new("A"))
+      end))
+      U.sleep(0)
+      -- the owner unloads, joining the cleanup, while setup is suspended
+      local unloading = fiber:dispose()
+      gate:open()
+      cordis.await(unloading)
+      U.sleep(0)
+      expect(fiber.state).to.equal(FiberState.DISPOSED)
+      expect(#logged).to.equal(1)
+    end)
+  end)
+
+  -- upstream #418: the disposers a component collects are disposed in LIFO
+  -- order, one after another; its other effects are disposed concurrently
+  describe("component effect order (upstream #418)", function()
+    local function slow(seq, name)
+      return cordis.async(function()
+        seq[#seq + 1] = name .. "-start"
+        U.sleep(100)
+        seq[#seq + 1] = name .. "-end"
+      end)
+    end
+    local function indexOf(list, value)
+      for i, v in ipairs(list) do
+        if v == value then
+          return i
+        end
+      end
+    end
+
+    it(
+      "component iterator disposes yielded effects in LIFO order and non-yielded effects concurrently",
+      U.withTimers(function(root)
+        local seq = {}
+        local fiber = root:use(cordis.iter(function(yield, ctx)
+          ctx:effect(function()
+            return slow(seq, "p1")
+          end, "p1")
+          local y1 = ctx:effect(function()
+            return slow(seq, "y1")
+          end, "y1")
+          yield(y1)
+          yield(slow(seq, "y2"))
+          ctx:on("custom-event", function() end)
+        end))
+        cordis.await(fiber)
+        expect(fiber:getEffects()).to.deep.equal({
+          { label = "p1", children = {} },
+          { label = "apply", children = { { label = "y1", children = {} } } },
+          { label = 'ctx.on("custom-event")', children = {} },
+        })
+
+        local unloading = fiber:dispose()
+        U.advance(50)
+        local started = { seq[1], seq[2] }
+        table.sort(started)
+        expect(#seq).to.equal(2)
+        expect(started).to.deep.equal({ "p1-start", "y2-start" })
+        U.advance(50)
+        expect(indexOf(seq, "p1-end")).to.be.ok()
+        expect(indexOf(seq, "y1-start")).to.be.ok()
+        expect(indexOf(seq, "y1-end")).to.equal(nil)
+        expect(indexOf(seq, "y2-end") < indexOf(seq, "y1-start")).to.equal(true)
+        U.advance(100)
+        cordis.await(unloading)
+        expect(indexOf(seq, "y1-end")).to.be.ok()
+        expect(fiber:getEffects()).to.deep.equal({})
+      end)
+    )
+
+    it(
+      "async component iterator rolls back yielded effects in LIFO order on failure",
+      U.withTimers(function(root)
+        root.logger:exporter({ levels = { default = 3 }, export = function() end })
+        local seq = {}
+        local fiber = root:use(cordis.asyncIter(function(yield)
+          yield(slow(seq, "1"))
+          U.sleep(50)
+          yield(slow(seq, "2"))
+          error(cordis.Error.new("fail"))
+        end))
+        U.advance(250)
+        expect(fiber:await()).to.reject("fail")
+        expect(seq).to.deep.equal({ "2-start", "2-end", "1-start", "1-end" })
+        expect(fiber:getEffects()).to.deep.equal({})
+      end)
+    )
+
+    it(
+      "an awaited yielded effect joins the LIFO teardown of the component",
+      U.withTimers(function(root)
+        local seq = {}
+        local fiber = root:use(cordis.asyncIter(function(yield, ctx)
+          local e1 = ctx:effect(function()
+            return function()
+              seq[#seq + 1] = "1"
+            end
+          end, "e1")
+          yield(e1:await())
+          yield(slow(seq, "2"))
+        end))
+        cordis.await(fiber)
+        expect(fiber:getEffects()).to.deep.equal({
+          { label = "apply", children = { { label = "e1", children = {} } } },
+        })
+        local unloading = fiber:dispose()
+        U.advance(100)
+        cordis.await(unloading)
+        expect(seq).to.deep.equal({ "2-start", "2-end", "1" })
+        expect(fiber:getEffects()).to.deep.equal({})
+      end)
+    )
+
+    it("component returning a same-fiber effect transfers ownership without duplicating it", function()
+      local root = U.root()
+      local disposer = spy.fn()
+      local fiber = cordis.await(root:use(function(ctx)
+        return ctx:effect(function()
+          return disposer
+        end, "inner")
+      end))
+      expect(fiber:getEffects()).to.deep.equal({
+        { label = "apply", children = { { label = "inner", children = {} } } },
+      })
+      cordis.await(fiber:dispose())
+      expect(disposer.calls).to.have.length(1)
+      expect(fiber:getEffects()).to.deep.equal({})
+    end)
+
+    it(
+      "Service.init iterator disposes yielded effects in LIFO order",
+      U.withTimers(function(root)
+        local seq = {}
+        local Foo = cordis.class("Foo")
+        Foo[cordis.symbols.init] = function()
+          return cordis.iter(function(yield)
+            yield(slow(seq, "1"))
+            yield(slow(seq, "2"))
+          end)()
+        end
+        local fiber = root:use(Foo)
+        cordis.await(fiber)
+        local unloading = fiber:dispose()
+        U.advance(200)
+        cordis.await(unloading)
+        expect(seq).to.deep.equal({ "2-start", "2-end", "1-start", "1-end" })
+      end)
+    )
+  end)
+
+  -- upstream #466: while the old execution of a replaced fiber unloads, an
+  -- access resolves through its committed view, not the incoming `inject`
+  it("resolves the services of the old execution while it unloads", function()
+    local root = U.root()
+    root:provide("foo", 42)
+    local errs = {}
+    root.logger:exporter({
+      levels = { default = 3 },
+      export = function(msg)
+        errs[#errs + 1] = msg
+      end,
+    })
+    local values = {}
+    local function old(ctx)
+      values[#values + 1] = ctx.foo
+      return function()
+        values[#values + 1] = ctx.foo
+      end
+    end
+    local fiber
+    cordis.await(root:inject({ "foo" }, function(ctx)
+      fiber = ctx:use(old)
+    end))
+    cordis.await(fiber)
+
+    -- the old execution does not declare `foo`, but its parent does
+    root.registry:replace(old, { inject = { "foo" }, apply = old })
+    cordis.await(fiber)
+    expect(errs).to.deep.equal({})
+    expect(values).to.deep.equal({ 42, 42, 42 })
   end)
 end)

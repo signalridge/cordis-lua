@@ -147,6 +147,66 @@ describe("Traceable caller", function()
     end))
   end)
 
+  -- upstream #452: `ctx:get()` traces the service with the def site, as a property read
+  it("keeps the def site of a service read through ctx:get()", function()
+    local outerOrigin
+
+    local Inner = cordis.class("Inner", Service)
+    function Inner:constructor(ctx)
+      Service.constructor(self, ctx, "inner")
+    end
+    function Inner:inspect()
+      return self[symbols.caller]
+    end
+
+    local Outer = cordis.class("Outer", Service)
+    function Outer:constructor(ctx)
+      Service.constructor(self, ctx, "outer")
+      outerOrigin = ctx
+    end
+    function Outer:inspect()
+      return self.ctx:get("inner"):inspect()
+    end
+
+    local root = U.root()
+    cordis.await(root:use(Inner))
+    cordis.await(root:use(Outer))
+
+    local caller
+    cordis.await(root:inject({ "outer" }, function(ctx)
+      caller = ctx["outer"]:inspect()
+    end))
+    expect(caller).to.equal(outerOrigin)
+  end)
+
+  -- `self.ctx:get(name)` in a service method resolves where `self.ctx[name]` does
+  it("resolves ctx:get() at the definition site under isolation", function()
+    local first = cordis.symbol("first")
+    local second = cordis.symbol("second")
+    local Probe = cordis.class("Probe", Service)
+    function Probe:constructor(ctx, tag)
+      Service.constructor(self, ctx, "foo")
+      self.tag = tag
+    end
+
+    local Relay = cordis.class("Relay", Service)
+    function Relay:constructor(ctx)
+      Service.constructor(self, ctx, "relay")
+    end
+    function Relay:inspect()
+      return self.ctx:get("foo").tag
+    end
+
+    local root = U.root()
+    cordis.await(root:use(function(ctx)
+      Probe.new(ctx:isolate("foo", first), "first")
+      Probe.new(ctx:isolate("foo", second), "second")
+    end))
+    cordis.await(root:isolate("foo", first):use(Relay))
+    expect(root:isolate("foo", second)["relay"]:inspect()).to.equal("first")
+    cordis.await(root.fiber:dispose())
+  end)
+
   -- shadow.spec.ts:157
   it("resolves same-name own provisions at their definition sites", function()
     local first = cordis.symbol("first")

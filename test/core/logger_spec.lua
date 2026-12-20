@@ -298,11 +298,22 @@ describe("Logger", function()
       },
     }
     local s1 = cordis.Logger.format(exporter, { name = "test", args = { "val=%x", 123 } })
-    expect(type(s1)).to.equal("string")
-    expect(s1:find("123", 1, true)).to.be.ok()
+    expect(s1).to.equal("val=[unformattable]")
 
     local s2 = cordis.Logger.format(exporter, { name = "test", args = { "prefix", { a = 1 } } })
-    expect(type(s2)).to.equal("string")
-    expect(s2:find("prefix", 1, true)).to.be.ok()
+    expect(s2).to.equal("prefix [unformattable]")
+  end)
+
+  it("does not reveal the raw value when a redacting formatter throws", function()
+    local exporter = {
+      formatters = {
+        r = function()
+          error("redactor failed")
+        end,
+      },
+    }
+    local s = cordis.Logger.format(exporter, { name = "test", args = { "key=%r", "SECRET_API_KEY_12345" } })
+    expect(s:find("SECRET", 1, true)).to.equal(nil)
+    expect(s).to.equal("key=[unformattable]")
   end)
 end)
