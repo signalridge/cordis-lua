@@ -153,7 +153,7 @@ local function stringify(value, seen)
     seen[value] = nil
     return "{" .. table.concat(parts, ",") .. "}"
   end
-  if value[1] ~= nil or next(value) == nil and getmetatable(value) == nil and false then
+  if value[1] ~= nil then
     for i = 1, #value do
       parts[i] = stringify(value[i], seen) or "null"
     end

@@ -228,4 +228,50 @@ describe("timer fixes (fidelity review)", function()
       iterator["return"](iterator):await()
     end)
   )
+
+  -- the library's own timer disposers are internal: disposing them does not
+  -- start a host task per disposer in the context they were collected in
+  it(
+    "disposes timers without a host task per disposer",
+    U.withTimers(function()
+      local base = U.host()
+      if not base.capture then
+        U.skip("needs a host with capture")
+      end
+      local spawns, counting = 0, false
+      local host = setmetatable({}, { __index = base })
+      function host.capture()
+        local scope = base.capture()
+        return setmetatable({
+          spawn = function(fn)
+            if counting then
+              spawns = spawns + 1
+            end
+            return scope.spawn(fn)
+          end,
+        }, { __index = scope })
+      end
+      local root = cordis.Context.new({ host = host })
+      cordis.await(root:use(Timer))
+      local fiber = root:plugin({
+        inject = { "timer" },
+        apply = function(ctx)
+          for _ = 1, 20 do
+            ctx:timeout(function() end, 1000)
+            ctx:interval(function() end, 1000)
+            ctx:timeout(1000)
+            ctx:interval(1000)
+            ctx:throttle(function() end, 1000)
+          end
+        end,
+      })
+      cordis.await(fiber)
+      counting = true
+      cordis.await(fiber.dispose())
+      counting = false
+      -- 100 disposers; only the user `finally` of each `timeout(delay)`
+      -- promise still runs as a task in its captured context (120 before)
+      expect(spawns).to.equal(20)
+    end)
+  )
 end)

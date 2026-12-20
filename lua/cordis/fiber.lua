@@ -352,7 +352,7 @@ end
 function Fiber:_execute(runner)
   local oldEpoch = runner.epoch
   local host = self.ctx.host
-  return trace.composeError(function(info)
+  return trace.composeError(function()
     local function safeCollect(dispose)
       if proto.callable(dispose) and not symbols.isSymbol(dispose) then
         runner.collect(dispose)
@@ -370,14 +370,12 @@ function Fiber:_execute(runner)
     elseif future.isThenable(effect) then
       return Future.resolve(host, effect):_next(safeCollect)
     elseif rawequal(mt, Iter) then
-      info.traceback = errors.traceback()
       effect.fn(safeCollect, table.unpack(effect.args, 1, effect.args.n))
       return nil
     elseif rawequal(mt, AsyncIter) then
       local function runIter()
         -- force async stack trace
         future.tick(host)
-        info.traceback = errors.traceback()
         if runner.epoch ~= oldEpoch then
           return nil
         end
@@ -1336,8 +1334,6 @@ local function runUpdate(fiber, host, config, noSave, queuedGate)
     return nil
   end
   local task = Future.resolve(host, result)
-  -- the failure is already reported by the fiber, so mark it handled here
-  task:_catch(function() end)
   if
     not restarted
     and task._state == 0
@@ -1387,7 +1383,6 @@ function Fiber:update(config, noSave)
         future.addWaitDep(gate.future, out, cycleErr)
       end
     end
-    out:_catch(function() end)
     return out
   end
   return runUpdate(fiber, host, config, noSave, nil)
