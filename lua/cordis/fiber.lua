@@ -665,6 +665,7 @@ function Fiber:effect(execute, lbl)
       return reserve()
     end
     if task then
+      cleanup.joined = true
       return afterTask()
     end
     return dispose()
@@ -780,11 +781,7 @@ function Fiber:effect(execute, lbl)
         setupError = err
         return dispose()
       end)
-      :_catch(function(e)
-        pcall(function()
-          this.ctx.logger:error(e)
-        end)
-      end)
+      :_catch(reportRollback)
   else
     setupPending = false
   end

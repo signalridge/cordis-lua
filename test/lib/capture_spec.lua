@@ -367,21 +367,24 @@ describe("host.capture, cancellable apply", function()
       local gate = sched.host.latch()
       local cleaned = 0
       local fiber = root:use(function(ctx)
-        ctx:effect(function()
+        ctx:effect(cordis.iter(function(yield)
+          -- a yielded disposer and a nested effect are both rolled back
+          yield(function()
+            cleaned = cleaned + 1
+          end)
           ctx:effect(function()
             return function()
               cleaned = cleaned + 1
             end
           end)
           gate:wait()
-          return function() end
-        end)
+        end))
       end)
       sched.host.sleep(0)
       expect(fiber.state).to.equal(FiberState.LOADING)
       cordis.await(fiber:dispose())
       expect(fiber.state).to.equal(FiberState.DISPOSED)
-      expect(cleaned).to.equal(1)
+      expect(cleaned).to.equal(2)
       cordis.await(root:close())
       gate:open()
     end)
