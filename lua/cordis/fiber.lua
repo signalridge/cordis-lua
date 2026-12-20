@@ -237,10 +237,13 @@ function Fiber:constructor(parent, config, inject, runtime, options)
       this._applyGroup = group
       this._disposables:push(group)
     end
-    -- a yielded effect of this fiber moves into the group
-    this._disposables:delete(dispose)
+    -- a yielded effect of this fiber moves into the group; an awaited effect
+    -- yields its plain disposer, whose wrapper is the registered entry
+    local child = cleanups[dispose]
+    local target = child and child.wrapper or dispose
+    this._disposables:delete(target)
     group.list:push(remember(this.ctx.host, this._scope, dispose), dispose)
-    local m = rawequal(getmetatable(dispose), Disposer) and rawget(dispose, S.effect)
+    local m = rawequal(getmetatable(target), Disposer) and rawget(target, S.effect)
     if m then
       local children = group[S.effect].children
       children[#children + 1] = m

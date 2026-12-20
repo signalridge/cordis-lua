@@ -1884,6 +1884,31 @@ describe("P2 correctness fixes", function()
       end)
     )
 
+    it(
+      "an awaited yielded effect joins the LIFO teardown of the component",
+      U.withTimers(function(root)
+        local seq = {}
+        local fiber = root:use(cordis.asyncIter(function(yield, ctx)
+          local e1 = ctx:effect(function()
+            return function()
+              seq[#seq + 1] = "1"
+            end
+          end, "e1")
+          yield(e1:await())
+          yield(slow(seq, "2"))
+        end))
+        cordis.await(fiber)
+        expect(fiber:getEffects()).to.deep.equal({
+          { label = "apply", children = { { label = "e1", children = {} } } },
+        })
+        local unloading = fiber:dispose()
+        U.advance(100)
+        cordis.await(unloading)
+        expect(seq).to.deep.equal({ "2-start", "2-end", "1" })
+        expect(fiber:getEffects()).to.deep.equal({})
+      end)
+    )
+
     it("component returning a same-fiber effect transfers ownership without duplicating it", function()
       local root = U.root()
       local disposer = spy.fn()
