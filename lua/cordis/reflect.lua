@@ -554,7 +554,7 @@ rootHandler = {
       elseif classes[mt] then
         if rawget(tv, SHADOW) == nil then
           local tr = rawget(tv, TRACKER)
-          if tr ~= nil then
+          if tr then
             local b = byte(prop, 1)
             if b ~= nil and b <= 95 and isSpecialProperty(prop) then
               return tv
@@ -723,7 +723,7 @@ rootHandler = {
                 end
                 if fn then
                   local tr = rawget(rawSvc, TRACKER)
-                  if tr ~= nil and tr.noShadow then
+                  if tr and tr.noShadow then
                     local byCtx = traceables[rawSvc]
                     local thit = byCtx and byCtx[ctx]
                     local service = (thit and thit[1] == tr) and thit[2] or createTraceable(ctx, rawSvc, tr)
@@ -880,8 +880,11 @@ local function unwrapReflect(self)
     local raw = s.target
     if rawequal(getmetatable(raw), ReflectService) then
       local tc = s.context
-      local ctx = tc and tc.tracker and tc.tracker.property == "ctx" and tc.useSite or self.ctx
-      return raw, ctx
+      if tc and tc.tracker and tc.tracker.property == "ctx" then
+        -- the use site, then the def site (the service whose method reached `self.ctx`)
+        return raw, tc.useSite, tc.defSite
+      end
+      return raw, self.ctx
     end
   elseif rawequal(getmetatable(self), ReflectService) then
     return self, rawget(self, "ctx")
@@ -906,11 +909,17 @@ function ReflectService:get(name, strict)
   if strict == nil then
     strict = true
   end
-  local raw, ctx = unwrapReflect(self)
-  local key = ctx[S.isolate][name]
+  local raw, ctx, defSite = unwrapReflect(self)
+  -- a service method reaches `self.ctx` through a shadow: resolve and trace at
+  -- its def site, as the property read `self.ctx[name]` does (upstream #452)
+  defSite = defSite or ctx
+  local key = defSite[S.isolate][name]
   local impl = key and raw.store[key]
   if not impl or (strict and impl.ctx.fiber.state ~= state().ACTIVE) then
     return nil
+  end
+  if not rawequal(defSite, ctx) then
+    ctx = ctx:extend({ [S.shadow] = defSite })
   end
   return getTraceable(ctx, impl.value)
 end

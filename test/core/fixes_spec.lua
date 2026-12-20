@@ -1599,4 +1599,32 @@ describe("P2 correctness fixes", function()
     expect(cordis.proto.get(root, "ping", luaChild)(luaChild)).to.equal("alt:alt1")
     expect(root:ping()).to.equal("root:v1")
   end)
+
+  -- `[Service.tracker] = false` opts out of tracing like nil, instead of
+  -- reaching `createTraceable` / `tr.noShadow` with a boolean on the root fast path
+  it("treats a false service tracker as no tracker", function()
+    local Bar = cordis.class("Bar")
+    function Bar:hello()
+      return "hi"
+    end
+    local root = U.root()
+    local bar = Bar.new()
+    rawset(bar, cordis.Service.tracker, false)
+    root.bar = bar
+    expect(root.bar:hello()).to.equal("hi")
+    root:mixin("bar", { "hello" })
+    expect(root:hello()).to.equal("hi")
+  end)
+
+  -- a component rejecting without a reason still fails its fiber
+  it("fails a fiber whose component rejects with nil", function()
+    local host = U.host()
+    local root = U.root()
+    local fiber = root:plugin(function()
+      return cordis.Future.reject(host, nil)
+    end)
+    expect(fiber:await()).to.reject()
+    expect(fiber.state).to.equal(FiberState.FAILED)
+    expect(fiber.error).never.to.equal(nil)
+  end)
 end)

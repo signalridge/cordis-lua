@@ -1102,7 +1102,7 @@ function Future:await()
       if cycleErr then
         error(
           type(cycleErr) == "table" and cycleErr
-            or require("cordis.error").Error.new("cannot await a re-entrant isolate update while notifying"),
+            or require("cordis.error").Error.new("cannot await a future that waits on the awaiting task"),
           0
         )
       end

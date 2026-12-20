@@ -243,7 +243,8 @@ function Fiber:constructor(parent, config, inject, runtime, options)
     local ok2, err2 = pcall(this._refresh, this)
     if not ok2 then
       if this.uid ~= nil then
-        this._error = err2
+        -- `_error == nil` means "not failed": store a reasonless error as `null`
+        this._error = err2 == nil and symbols.null or err2
       end
       pcall(function()
         this.ctx.logger:error(err2)
@@ -1032,7 +1033,8 @@ function Fiber:_reload()
       end
       -- A superseded load still needs cleanup, but cannot fail the new target.
       if self.uid ~= nil and self._runner.epoch == oldEpoch then
-        self._error = err
+        -- `_error == nil` means "not failed": store a reasonless rejection as `null`
+        self._error = err == nil and symbols.null or err
         self._runner.epoch = INACTIVE
       end
       -- impl guarantees that the error is non-null (?)
