@@ -1210,4 +1210,32 @@ describe("loader P1 lifecycle fixes: #8, #12", function()
     loaderWait:await()
     expect(done).to.equal(true)
   end)
+
+  -- a group providing a service disposes its descendant dependents before its
+  -- own effects; they must see the group UNLOADING (entry case 2), not ACTIVE,
+  -- or each child entry is committed as disabled
+  it("does not disable the child entries of a providing group that disposes itself", function()
+    local _, loader = T.setup()
+    local ProvidingGroup = cordis.class("ProvidingGroup", L.Group)
+    function ProvidingGroup:constructor(ctx, config)
+      L.Group.constructor(self, ctx, config)
+      ctx:provide("grpSvc", { ok = true })
+    end
+    local Child = cordis.class("Child")
+    Child.inject = { "grpSvc" }
+    function Child:constructor() end
+    loader:mock("pgroup", ProvidingGroup)
+    loader:mock("child", Child)
+    loader:create({ id = "grp1", name = "pgroup", group = true, config = { { id = "ch1", name = "child" } } }):await()
+    T.sleep()
+    expect(loader:expectFiber("ch1").state).to.equal(FiberState.ACTIVE)
+
+    loader.changes = {}
+    cordis.await(loader:expectFiber("grp1"):dispose())
+    T.sleep()
+    expect(#loader.changes).to.equal(1)
+    expect(loader.changes[1].id).to.equal("grp1")
+    expect(loader.changes[1].options.disabled).to.equal(true)
+    expect(loader.store.grp1.options.config[1].disabled).to.equal(nil)
+  end)
 end)

@@ -1056,6 +1056,11 @@ end
 
 function Fiber:_unload()
   local host = self.ctx.host
+  -- every caller publishes UNLOADING through `_updateState()` once this
+  -- returns, but `check()` below already disposes descendant dependents:
+  -- they must observe this fiber leaving ACTIVE (`_updateState()` captured
+  -- the old state before calling back here)
+  self.state = UNLOADING
   local f, resolve, reject = Future.withResolvers(host)
 
   local function finish()
@@ -1148,7 +1153,12 @@ function Fiber:_unload()
       end
       for _, dep in ipairs(toDispose) do
         if dep.uid ~= nil then
-          pcall(dep.dispose, dep)
+          local ok, err = pcall(dep.dispose, dep)
+          if not ok then
+            pcall(function()
+              self.ctx.logger:error(err)
+            end)
+          end
         end
       end
     end
