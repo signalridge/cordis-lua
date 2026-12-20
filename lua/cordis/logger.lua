@@ -301,6 +301,10 @@ function Logger.format(exporter, message)
           return str
         end
       end
+      -- a failing custom formatter may be a redacting one: never reveal the raw value
+      if formatter ~= defaultFormatters[char] then
+        return "[unformattable]"
+      end
       local okVal, valStr = pcall(jsString, value)
       return okVal and valStr or "[unformattable]"
     end
@@ -310,14 +314,20 @@ function Logger.format(exporter, message)
   local oFormatter = (exporter.formatters and exporter.formatters.o) or defaultFormatters.o
   for j = i, n do
     local arg = args[j]
+    local str
     if type(arg) == "table" and not rawequal(arg, symbols.null) then
       local ok, formatted = pcall(oFormatter, arg, exporter, message)
       if ok then
         arg = formatted
+      elseif oFormatter ~= defaultFormatters.o then
+        str = "[unformattable]"
       end
     end
-    local okStr, str = pcall(jsString, arg)
-    format = format .. " " .. (okStr and str or "[unformattable]")
+    if not str then
+      local okStr, s = pcall(jsString, arg)
+      str = okStr and s or "[unformattable]"
+    end
+    format = format .. " " .. str
   end
 
   local maxLength = exporter.maxLength or 10240
