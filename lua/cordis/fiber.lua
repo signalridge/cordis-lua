@@ -1267,16 +1267,24 @@ local function runUpdate(fiber, host, config, noSave, queuedGate)
   if not fiber.runtime then
     error(errors.Error.new("cannot update config on root fiber"), 2)
   end
-  local myGen = (fiber._updateGen or 0) + 1
-  fiber._updateGen = myGen
-  local loaded = fiber._runner.epoch ~= INACTIVE
+  -- `_resolve()` may yield: requests are ordered when they start, but only a
+  -- request whose config resolved claims a generation, so an invalid newer
+  -- update cannot supersede a valid older one
+  local myReq = (fiber._updateReq or 0) + 1
+  fiber._updateReq = myReq
   local resolved = fiber:_resolve(config)
-  if fiber._updateGen ~= myGen then
+  -- the fiber may have been disposed, or finished loading, meanwhile
+  fiber:assertActive()
+  if (fiber._updateGenReq or 0) > myReq then
     if queuedGate then
       releaseUpdateGate(fiber, queuedGate)
     end
     return fiber:await():_next(function() end)
   end
+  local myGen = (fiber._updateGen or 0) + 1
+  fiber._updateGen = myGen
+  fiber._updateGenReq = myReq
+  local loaded = fiber._runner.epoch ~= INACTIVE
   local gate = queuedGate
   if not gate or gate.done then
     gate = makeUpdateGate(nil)

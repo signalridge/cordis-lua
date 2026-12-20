@@ -883,6 +883,117 @@ describe("P2 correctness fixes", function()
     expect(applied).to.deep.equal({ 0, 2 })
   end)
 
+  -- upstream #403: an update whose config fails to resolve does not
+  -- supersede an older valid update still resolving its config
+  it("keeps a valid update when a newer one fails config resolution", function()
+    local root = U.root()
+    local host = U.host()
+    local gate1, open1 = cordis.Future.withResolvers(host)
+    local paused1, markPaused1 = cordis.Future.withResolvers(host)
+    local commits = {}
+    local fiber = cordis.await(root:use(function() end, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 1 then
+          markPaused1()
+          gate1:await()
+        elseif cfg.value == 2 then
+          error(cordis.Error.new("invalid config"))
+        end
+        return resolve(cfg)
+      end,
+      commit = function(_, cfg)
+        commits[#commits + 1] = cfg.value
+      end,
+    }))
+
+    local u1 = cordis.async(function()
+      return fiber:update({ value = 1 })
+    end)()
+    paused1:await()
+    expect(function()
+      fiber:update({ value = 2 })
+    end).to.throw("invalid config")
+    open1()
+    cordis.await(u1)
+    expect(commits).to.deep.equal({ 1 })
+    expect(fiber.config.value).to.equal(1)
+  end)
+
+  -- upstream #476: an update resuming from config resolution after the
+  -- fiber was disposed does not commit
+  it("does not commit an update resolving its config across dispose", function()
+    local root = U.root()
+    local host = U.host()
+    local gate, open = cordis.Future.withResolvers(host)
+    local paused, markPaused = cordis.Future.withResolvers(host)
+    local commits = {}
+    local fiber = cordis.await(root:use(function() end, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 3 then
+          markPaused()
+          gate:await()
+        end
+        return resolve(cfg)
+      end,
+      commit = function(_, cfg)
+        commits[#commits + 1] = cfg.value
+      end,
+    }))
+
+    local u3 = cordis.async(function()
+      return fiber:update({ value = 3 })
+    end)()
+    paused:await()
+    cordis.await(fiber:dispose())
+    open()
+    expect(u3).to.reject("inactive context")
+    expect(commits).to.deep.equal({})
+    expect(fiber.config.value).to.equal(0)
+    expect(fiber.state).to.equal(FiberState.DISPOSED)
+  end)
+
+  -- a fiber that finished loading while the update resolved its config
+  -- goes through internal/update, not a direct restart
+  it("re-reads the loaded state after config resolution", function()
+    local root = U.root()
+    local host = U.host()
+    local gate, open = cordis.Future.withResolvers(host)
+    local paused, markPaused = cordis.Future.withResolvers(host)
+    local applied, updates = {}, {}
+    local fiber = root:plugin({
+      inject = { "dep" },
+      apply = function(ctx, cfg)
+        applied[#applied + 1] = cfg.value
+        ctx:on("internal/update", function(_, nextCfg)
+          -- veto the restart
+          updates[#updates + 1] = nextCfg.value
+        end)
+      end,
+    }, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 1 then
+          markPaused()
+          gate:await()
+        end
+        return resolve(cfg)
+      end,
+    })
+    U.sleep(0)
+    expect(fiber.state).to.equal(FiberState.PENDING)
+
+    local u = cordis.async(function()
+      return fiber:update({ value = 1 })
+    end)()
+    paused:await()
+    root:provide("dep", "value")
+    cordis.await(fiber)
+    expect(applied).to.deep.equal({ 0 })
+    open()
+    cordis.await(u)
+    expect(updates).to.deep.equal({ 1 })
+    expect(applied).to.deep.equal({ 0 })
+  end)
+
   it("serializes >=3 concurrent updates with sync middle update without deadlocking", function()
     local root = U.root()
     local host = U.host()
