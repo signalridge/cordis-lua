@@ -952,6 +952,50 @@ describe("P2 correctness fixes", function()
     expect(fiber.state).to.equal(FiberState.DISPOSED)
   end)
 
+  -- two direct updates paused in config resolution run internal/update in
+  -- FIFO order, not concurrently
+  it("serializes direct updates that both paused resolving their config", function()
+    local root = U.root()
+    local host = U.host()
+    local gate1, open1 = cordis.Future.withResolvers(host)
+    local gate2, open2 = cordis.Future.withResolvers(host)
+    local seq = {}
+    local fiber = cordis.await(root:use(function(ctx)
+      ctx:on(
+        "internal/update",
+        cordis.async(function(_, cfg)
+          seq[#seq + 1] = "listen-start:" .. cfg.value
+          U.sleep(20)
+          seq[#seq + 1] = "listen-end:" .. cfg.value
+        end)
+      )
+    end, { value = 0 }, {
+      config = function(_, cfg, resolve)
+        if cfg.value == 1 then
+          gate1:await()
+        elseif cfg.value == 2 then
+          gate2:await()
+        end
+        return resolve(cfg)
+      end,
+    }))
+
+    local u1 = cordis.async(function()
+      return fiber:update({ value = 1 })
+    end)()
+    local u2 = cordis.async(function()
+      return fiber:update({ value = 2 })
+    end)()
+    U.sleep(0)
+    open1()
+    U.sleep(0)
+    expect(seq).to.deep.equal({ "listen-start:1" })
+    open2()
+    cordis.Future.all(host, { u1, u2 }):await()
+    expect(seq).to.deep.equal({ "listen-start:1", "listen-end:1", "listen-start:2", "listen-end:2" })
+    expect(fiber.config.value).to.equal(2)
+  end)
+
   -- a fiber that finished loading while the update resolved its config
   -- goes through internal/update, not a direct restart
   it("re-reads the loaded state after config resolution", function()

@@ -1376,6 +1376,32 @@ releaseUpdateGate = function(fiber, gate)
   end
 end
 
+local applyUpdate
+
+-- run `run(gate)` once the update holding `prev` released it
+local function queueUpdate(fiber, host, prev, run)
+  local cycleErr = errors.Error.new("cannot await a re-entrant fiber update")
+  local gate = makeUpdateGate(nil)
+  fiber._updateTail = gate
+  local prevFut = ensureUpdateFuture(fiber, prev, host, cycleErr)
+  local out
+  out = prevFut:next(function()
+    local ok, res = pcall(run, gate)
+    if not ok then
+      releaseUpdateGate(fiber, gate)
+      error(res, 0)
+    end
+    return res
+  end)
+  if not gate.done and not gate.syncCo then
+    gate.task = out
+    if gate.future then
+      future.addWaitDep(gate.future, out, cycleErr)
+    end
+  end
+  return out
+end
+
 local function runUpdate(fiber, host, config, noSave, queuedGate)
   fiber:assertActive()
   if not fiber.runtime then
@@ -1387,6 +1413,21 @@ local function runUpdate(fiber, host, config, noSave, queuedGate)
   local myReq = (fiber._updateReq or 0) + 1
   fiber._updateReq = myReq
   local resolved = fiber:_resolve(config)
+  -- an update holding the gate may have started while this one resolved
+  -- its config: queue behind it
+  if not queuedGate then
+    local prev = fiber._updateTail
+    if prev and not prev.done and (fiber._updateGenReq or 0) <= myReq then
+      fiber:assertActive()
+      return queueUpdate(fiber, host, prev, function(gate)
+        return applyUpdate(fiber, host, config, resolved, noSave, gate, myReq)
+      end)
+    end
+  end
+  return applyUpdate(fiber, host, config, resolved, noSave, queuedGate, myReq)
+end
+
+applyUpdate = function(fiber, host, config, resolved, noSave, queuedGate, myReq)
   -- the fiber may have been disposed, or finished loading, meanwhile
   fiber:assertActive()
   if (fiber._updateGenReq or 0) > myReq then
@@ -1488,26 +1529,9 @@ function Fiber:update(config, noSave)
   local host = self.ctx.host
   local prev = fiber._updateTail
   if prev and not prev.done then
-    local cycleErr = errors.Error.new("cannot await a re-entrant fiber update")
-    local gate = makeUpdateGate(nil)
-    fiber._updateTail = gate
-    local prevFut = ensureUpdateFuture(fiber, prev, host, cycleErr)
-    local out
-    out = prevFut:next(function()
-      local ok, res = pcall(runUpdate, fiber, host, config, noSave, gate)
-      if not ok then
-        releaseUpdateGate(fiber, gate)
-        error(res, 0)
-      end
-      return res
+    return queueUpdate(fiber, host, prev, function(gate)
+      return runUpdate(fiber, host, config, noSave, gate)
     end)
-    if not gate.done and not gate.syncCo then
-      gate.task = out
-      if gate.future then
-        future.addWaitDep(gate.future, out, cycleErr)
-      end
-    end
-    return out
   end
   return runUpdate(fiber, host, config, noSave, nil)
 end
