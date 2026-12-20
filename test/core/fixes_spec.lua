@@ -1738,4 +1738,72 @@ describe("P2 correctness fixes", function()
     expect(fiber.state).to.equal(FiberState.FAILED)
     expect(fiber.error).never.to.equal(nil)
   end)
+
+  -- upstream #414: a failing rollback of a failed effect setup neither
+  -- replaces the setup error nor goes unreported
+  describe("effect setup rollback", function()
+    local function capture(root)
+      local logged = {}
+      root.logger:exporter({
+        levels = { default = 3 },
+        export = function(msg)
+          logged[#logged + 1] = msg
+        end,
+      })
+      return logged
+    end
+
+    it("rethrows the setup error over a throwing rollback, which is logged", function()
+      local root = U.root()
+      local logged = capture(root)
+      local fiber = cordis.await(root:use(function() end))
+      expect(function()
+        fiber.ctx:effect(cordis.iter(function(yield)
+          yield(function()
+            error(cordis.Error.new("B"))
+          end)
+          error(cordis.Error.new("A"))
+        end))
+      end).to.throw("A")
+      expect(#logged).to.equal(1)
+    end)
+
+    it("logs a rejecting asynchronous rollback once", function()
+      local host = U.host()
+      local root = U.root()
+      local logged = capture(root)
+      local fiber = cordis.await(root:use(function() end))
+      expect(function()
+        fiber.ctx:effect(cordis.iter(function(yield)
+          yield(function()
+            return cordis.Future.reject(host, cordis.Error.new("B"))
+          end)
+          error(cordis.Error.new("A"))
+        end))
+      end).to.throw("A")
+      U.sleep(0)
+      expect(#logged).to.equal(1)
+    end)
+
+    it("leaves a rejecting rollback joined by the unloading owner to the owner", function()
+      local host = U.host()
+      local root = U.root()
+      local logged = capture(root)
+      local fiber = cordis.await(root:use(function() end))
+      expect(function()
+        fiber.ctx:effect(cordis.iter(function(yield)
+          yield(function()
+            return cordis.Future.reject(host, cordis.Error.new("B"))
+          end)
+          -- the owner unloads, joining this cleanup, while setup still runs
+          fiber:dispose()
+          error(cordis.Error.new("A"))
+        end))
+      end).to.throw("A")
+      cordis.await(fiber:await())
+      U.sleep(0)
+      expect(fiber.state).to.equal(FiberState.DISPOSED)
+      expect(#logged).to.equal(1)
+    end)
+  end)
 end)

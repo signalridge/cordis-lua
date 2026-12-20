@@ -415,6 +415,12 @@ function Fiber:_execute(runner)
   end, runner.getOuterStack)
 end
 
+local CLOSE_MT = {
+  __close = function(guard)
+    guard[1]()
+  end,
+}
+
 function Fiber:effect(execute, lbl)
   lbl = lbl or "anonymous"
   self:assertActive()
@@ -579,6 +585,8 @@ function Fiber:effect(execute, lbl)
   rawset(wrapper, S.effect, meta)
   cleanup.join = function()
     if cleanup.inFlight then
+      -- the joiner (an unloading owner, an outer effect) reports its failure
+      cleanup.joined = true
       return cleanup.inFlight
     end
     if not runner.epoch then
@@ -586,6 +594,7 @@ function Fiber:effect(execute, lbl)
     end
     runner.epoch = false
     if settingUp then
+      cleanup.joined = true
       return reserve()
     end
     if task then
@@ -644,13 +653,50 @@ function Fiber:effect(execute, lbl)
   -- register the wrapper before running setup
   unregister = self._disposables:push(wrapper)
 
-  local ok, result = pcall(self._execute, self, runner)
+  -- roll back what setup collected. A failing rollback never replaces the
+  -- setup error; it is reported here unless a joiner (an unloading owner, an
+  -- outer effect) already reports the failure of the cleanup it waits for.
+  local function reportRollback(err)
+    if not cleanup.joined then
+      pcall(function()
+        this.ctx.logger:error(err)
+      end)
+    end
+  end
+  local function rollback()
+    local okDispose, barrier = pcall(dispose)
+    if not okDispose then
+      reportRollback(barrier)
+    elseif barrier then
+      barrier:_catch(reportRollback)
+    end
+  end
+
+  local ok, result
+  do
+    -- the task running setup may be closed while setup is suspended (a
+    -- cancelled apply): `pcall` then never returns, so settle the cleanup
+    -- (and what setup collected) here, or a join waits for it forever
+    local returned = false
+    local _ <close> = setmetatable({
+      function()
+        if returned then
+          return
+        end
+        settingUp = false
+        setupPending = false
+        rollback()
+      end,
+    }, CLOSE_MT)
+    ok, result = pcall(self._execute, self, runner)
+    returned = true
+  end
   settingUp = false
   if not ok then
     setupPending = false
-    -- roll back what setup collected; an unload that started during setup
-    -- waits for this rollback, whether or not it succeeds
-    dispose()
+    -- an unload that started during setup waits for this rollback, whether
+    -- or not it succeeds
+    rollback()
     error(result, 0)
   end
   task = result
@@ -1207,12 +1253,6 @@ function Fiber:restart()
   end
   return fiber:await():_next(function() end)
 end
-
-local CLOSE_MT = {
-  __close = function(guard)
-    guard[1]()
-  end,
-}
 
 local function makeUpdateGate(task)
   return { done = false, task = task }
