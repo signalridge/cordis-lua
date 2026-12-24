@@ -5,6 +5,13 @@ All notable changes to cordis-lua will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4](https://github.com/signalridge/cordis-lua/compare/v1.0.3...v1.0.4) (2026-12-24)
+
+
+### Dependencies
+
+* **actions:** bump the actions group across 1 directory with 2 updates ([#64](https://github.com/signalridge/cordis-lua/issues/64)) ([40949df](https://github.com/signalridge/cordis-lua/commit/40949df92de0f9ad25fdab85f1f70f4f23b2417f))
+
 ## [1.0.3](https://github.com/signalridge/cordis-lua/compare/v1.0.2...v1.0.3) (2026-12-20)
 
 
